@@ -49,11 +49,13 @@ requires the explicit resume flag. Stop is cooperative and does not liquidate.
 
 ## Operator-attested manual EOD boundary
 
-`forward-ingest` reads one local, single-market-date CSV or saved HTML archive file. It performs no
-download and accepts only the exact source identity `official_dse_public_eod_archive`. The operator
-must obtain the file manually through ordinary access and provide the exact attestation shown
-above. AmarStock automation, HTTP clients, browser automation, TLS bypasses, external messages,
-and broker access are absent from this path.
+`forward-ingest` reads a local CSV or saved HTML archive file. Single-market-date parsing remains
+the default. A source containing more than one market date fails closed unless the operator adds
+the explicit `--multi-date-container` option. It performs no download and accepts only the exact
+source identity `official_dse_public_eod_archive`. The operator must obtain the file manually
+through ordinary access and provide the exact attestation shown above. AmarStock automation, HTTP
+clients, browser automation, TLS bypasses, external messages, and broker access are absent from
+this path.
 
 The command captures its own UTC receipt timestamp and records the separately attested session
 completion time. Availability is the later of those values. It refuses a session completed before
@@ -69,6 +71,28 @@ ledgers bind original filename, hashes, parser version, source, attestation, rec
 full source symbol set, row count, and missing/unavailable symbols. Re-ingesting identical bytes is
 idempotent. A corrected file receives a new hash/version and links to, but never overwrites, the
 prior event or availability time.
+
+In explicit multi-date mode the complete populated table is validated before a requested date is
+derived. Evidence additionally binds the raw hash, canonical full-container hash, complete date
+set and row counts, table schema, requested-date slice hash, and separate raw-source and ingestion
+receipt timestamps. Canonical logical rows contain the source DATE, trading code, LTP, OHLC, YCP,
+trade count, value, and volume, sorted by date then code. The preserved raw bytes remain the source
+of truth. A second raw container with the same `(market_date, date-slice hash)` is logically
+idempotent and creates no additional accepted version or audit activation; a different slice uses
+the existing correction/version path. Availability is never earlier than session completion,
+raw-source receipt, or ingestion receipt, so delayed ingestion cannot create a historical decision.
+
+Example explicit multi-date ingestion (one requested date per invocation):
+
+```powershell
+python -m app.minimal_v1_cli forward-ingest `
+  --file C:\path\to\manually-obtained-multi-date-dse-eod.html `
+  --market-date 2026-08-18 `
+  --multi-date-container `
+  --source official_dse_public_eod_archive `
+  --session-completed-at 2026-08-18T14:10:00+06:00 `
+  --attestation $attestation
+```
 
 DSE public observations are always `raw_unadjusted`. Missing, suspended, or nonpositive source
 rows are surfaced and never synthesized. The runner can consume the accepted evidence, but it

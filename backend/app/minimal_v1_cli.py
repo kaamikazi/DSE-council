@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     forward_ingest.add_argument("--file", type=Path, required=True)
     forward_ingest.add_argument("--market-date", type=date.fromisoformat, required=True)
     forward_ingest.add_argument("--source", choices=(MANUAL_SOURCE_IDENTITY,), required=True)
+    forward_ingest.add_argument("--multi-date-container", action="store_true")
     forward_ingest.add_argument(
         "--session-completed-at", type=datetime.fromisoformat, required=True
     )
@@ -107,6 +108,7 @@ def main() -> int:
                         args.source,
                         args.attestation,
                         args.session_completed_at,
+                        multi_date_container=args.multi_date_container,
                     )
             elif args.command == "forward-start":
                 with runner.lock:

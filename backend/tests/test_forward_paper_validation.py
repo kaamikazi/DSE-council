@@ -37,6 +37,7 @@ from app.services.forward_paper_validation import (
     MANUAL_ATTESTATION,
     MANUAL_EVIDENCE_CLASS,
     MANUAL_SOURCE_IDENTITY,
+    MULTI_DATE_SOURCE_CONTAINER,
     SESSION_NAME,
     ForwardPaperValidationRunner,
     ForwardValidationError,
@@ -219,6 +220,15 @@ def _manual_html(raw_csv: bytes) -> bytes:
     return "".join(parts).encode()
 
 
+def _multi_date_csv(first: date, second: date) -> bytes:
+    first_rows = list(csv.reader(io.StringIO(_manual_csv(first).decode())))
+    second_rows = list(csv.reader(io.StringIO(_manual_csv(second).decode())))
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerows([first_rows[0], *second_rows[1:], *first_rows[1:]])
+    return output.getvalue().encode()
+
+
 def _multi_table_html(*tables: str) -> bytes:
     return ("<html><body>" + "".join(tables) + "</body></html>").encode()
 
@@ -246,8 +256,13 @@ def _ingest(
     *,
     market_date: date = date(2026, 8, 10),
     receipt: datetime = datetime(2026, 8, 10, 8, 15, tzinfo=UTC),
+    multi_date_container: bool = False,
 ) -> dict[str, Any]:
-    completed = datetime(2026, 8, 10, 14, 10, tzinfo=ZoneInfo("Asia/Dhaka"))
+    completed = datetime.combine(
+        market_date,
+        datetime.min.time().replace(hour=14, minute=10),
+        ZoneInfo("Asia/Dhaka"),
+    )
     return runner.ingest_manual_eod(
         path,
         market_date,
@@ -255,6 +270,7 @@ def _ingest(
         MANUAL_ATTESTATION,
         completed,
         receipt_time=receipt,
+        multi_date_container=multi_date_container,
     )
 
 
@@ -520,6 +536,262 @@ def test_forward_ingest_cli_contract() -> None:
     assert parsed.command == "forward-ingest"
     assert parsed.source == MANUAL_SOURCE_IDENTITY
     assert parsed.attestation == MANUAL_ATTESTATION
+    assert parsed.multi_date_container is False
+    opted_in = build_parser().parse_args(
+        [
+            "forward-ingest",
+            "--file",
+            "dse-eod.html",
+            "--market-date",
+            "2026-08-18",
+            "--source",
+            MANUAL_SOURCE_IDENTITY,
+            "--multi-date-container",
+            "--session-completed-at",
+            "2026-08-18T14:10:00+06:00",
+            "--attestation",
+            MANUAL_ATTESTATION,
+        ]
+    )
+    assert opted_in.multi_date_container is True
+
+
+def test_multi_date_source_requires_explicit_opt_in(
+    db: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    source = tmp_path / "multi-date.csv"
+    source.write_bytes(_multi_date_csv(date(2026, 8, 18), date(2026, 8, 19)))
+    with pytest.raises(ForwardValidationError, match="Claimed-date mismatch"):
+        _ingest(
+            runner,
+            source,
+            market_date=date(2026, 8, 18),
+            receipt=datetime(2026, 8, 20, tzinfo=UTC),
+        )
+    session = runner._session()
+    assert session is not None
+    assert runner._manual_runs(session) == []
+
+
+def test_multi_date_container_derives_complete_deterministic_slices(
+    db: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    raw = _multi_date_csv(date(2026, 8, 18), date(2026, 8, 19))
+    source = tmp_path / "multi-date.csv"
+    source.write_bytes(raw)
+    first = _ingest(
+        runner,
+        source,
+        market_date=date(2026, 8, 18),
+        receipt=datetime(2026, 8, 20, tzinfo=UTC),
+        multi_date_container=True,
+    )
+    second = _ingest(
+        runner,
+        source,
+        market_date=date(2026, 8, 19),
+        receipt=datetime(2026, 8, 21, tzinfo=UTC),
+        multi_date_container=True,
+    )
+    assert source.read_bytes() == raw
+    assert first["source_container_kind"] == MULTI_DATE_SOURCE_CONTAINER
+    assert first["raw_source_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert first["logical_container_sha256"] == second["logical_container_sha256"]
+    assert first["normalized_date_slice_sha256"] != second["normalized_date_slice_sha256"]
+    assert first["contained_market_dates"] == ["2026-08-18", "2026-08-19"]
+    assert first["source_rows_by_market_date"] == {
+        "2026-08-18": len(EXPANDED_UNIVERSE),
+        "2026-08-19": len(EXPANDED_UNIVERSE),
+    }
+    assert first["slice_row_count"] == len(EXPANDED_UNIVERSE)
+    assert second["slice_row_count"] == len(EXPANDED_UNIVERSE)
+    assert first["eligible_symbols"] == list(EXPANDED_UNIVERSE)
+    assert second["eligible_symbols"] == list(EXPANDED_UNIVERSE)
+    assert first["missing_symbols"] == second["missing_symbols"] == []
+    assert first["raw_source_received_at"] == "2026-08-20T00:00:00+00:00"
+    assert second["raw_source_received_at"] == first["raw_source_received_at"]
+    assert second["ingestion_received_at"] == "2026-08-21T00:00:00+00:00"
+    assert second["availability_timestamp"] == second["ingestion_received_at"]
+    first_slice = json.loads((tmp_path / first["date_slice_relative_path"]).read_bytes())
+    second_slice = json.loads((tmp_path / second["date_slice_relative_path"]).read_bytes())
+    assert {row["DATE"] for row in first_slice} == {"2026-08-18"}
+    assert {row["DATE"] for row in second_slice} == {"2026-08-19"}
+    assert len(first_slice) == len(second_slice) == len(EXPANDED_UNIVERSE)
+    assert (
+        hashlib.sha256(
+            (tmp_path / first["logical_container_relative_path"]).read_bytes()
+        ).hexdigest()
+        == first["logical_container_sha256"]
+    )
+    session = runner._session()
+    assert session is not None
+    assert len(runner._manual_runs(session)) == 2
+    assert int(db.scalar(select(func.count()).select_from(Order)) or 0) == 0
+    assert int(db.scalar(select(func.count()).select_from(Transaction)) or 0) == 0
+
+
+@pytest.mark.parametrize("requested", [date(2026, 8, 17), date(2026, 8, 20)])
+def test_multi_date_container_rejects_absent_requested_date(
+    db: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requested: date,
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    source = tmp_path / "multi-date.csv"
+    source.write_bytes(_multi_date_csv(date(2026, 8, 18), date(2026, 8, 19)))
+    with pytest.raises(ForwardValidationError, match="absent from source container"):
+        _ingest(
+            runner,
+            source,
+            market_date=requested,
+            receipt=datetime(2026, 8, 21, tzinfo=UTC),
+            multi_date_container=True,
+        )
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_multi_date_container_rejects_duplicate_date_code_pairs(
+    db: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    conflicting: bool,
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    rows = list(
+        csv.reader(io.StringIO(_multi_date_csv(date(2026, 8, 18), date(2026, 8, 19)).decode()))
+    )
+    duplicate = list(rows[1])
+    if conflicting:
+        duplicate[7] = "99.5"
+    rows.append(duplicate)
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(rows)
+    source = tmp_path / "duplicate.csv"
+    source.write_text(output.getvalue(), encoding="utf-8", newline="")
+    with pytest.raises(ForwardValidationError, match="Duplicate DSE date/code pair"):
+        _ingest(
+            runner,
+            source,
+            market_date=date(2026, 8, 18),
+            receipt=datetime(2026, 8, 20, tzinfo=UTC),
+            multi_date_container=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "message"),
+    [("DATE", "", "Invalid market date"), ("LTP*", "bad", "Invalid LTP")],
+)
+def test_multi_date_container_rejects_missing_date_and_malformed_value(
+    db: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    column: str,
+    value: str,
+    message: str,
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    rows = list(
+        csv.reader(io.StringIO(_multi_date_csv(date(2026, 8, 18), date(2026, 8, 19)).decode()))
+    )
+    rows[1][rows[0].index(column)] = value
+    output = io.StringIO(newline="")
+    csv.writer(output, lineterminator="\n").writerows(rows)
+    source = tmp_path / "malformed.csv"
+    source.write_text(output.getvalue(), encoding="utf-8", newline="")
+    with pytest.raises(ForwardValidationError, match=message):
+        _ingest(
+            runner,
+            source,
+            market_date=date(2026, 8, 18),
+            receipt=datetime(2026, 8, 20, tzinfo=UTC),
+            multi_date_container=True,
+        )
+
+
+def test_multi_date_container_rejects_ambiguous_populated_tables(
+    db: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    csv_bytes = _multi_date_csv(date(2026, 8, 18), date(2026, 8, 19))
+    source = tmp_path / "ambiguous.html"
+    source.write_bytes(
+        _multi_table_html(_manual_html_table(csv_bytes), _manual_html_table(csv_bytes))
+    )
+    with pytest.raises(ForwardValidationError, match="ambiguous populated matching tables"):
+        _ingest(
+            runner,
+            source,
+            market_date=date(2026, 8, 18),
+            receipt=datetime(2026, 8, 20, tzinfo=UTC),
+            multi_date_container=True,
+        )
+
+
+def test_multi_date_logical_dedup_and_different_slice_versioning(
+    db: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _manual_runner(db, tmp_path, monkeypatch)
+    base_csv = _multi_date_csv(date(2026, 8, 18), date(2026, 8, 19))
+    first_source = tmp_path / "first.html"
+    second_source = tmp_path / "second.html"
+    first_source.write_bytes(_multi_table_html(_manual_html_table(base_csv)))
+    second_source.write_bytes(
+        (
+            "<html><body><p>saved at another time</p>"
+            + _manual_html_table(base_csv)
+            + "</body></html>"
+        ).encode()
+    )
+    first = _ingest(
+        runner,
+        first_source,
+        market_date=date(2026, 8, 18),
+        receipt=datetime(2026, 8, 20, tzinfo=UTC),
+        multi_date_container=True,
+    )
+    duplicate = _ingest(
+        runner,
+        second_source,
+        market_date=date(2026, 8, 18),
+        receipt=datetime(2026, 8, 21, tzinfo=UTC),
+        multi_date_container=True,
+    )
+    assert duplicate["event_id"] == first["event_id"]
+    assert duplicate["version"] == 1
+    rows = list(csv.reader(io.StringIO(base_csv.decode())))
+    close_position = rows[0].index("CLOSEP*")
+    target = next(row for row in rows[1:] if row[1] == "2026-08-18" and row[2] == "GP")
+    target[close_position] = "100.5"
+    changed = io.StringIO(newline="")
+    csv.writer(changed, lineterminator="\n").writerows(rows)
+    correction_source = tmp_path / "correction.csv"
+    correction_source.write_text(changed.getvalue(), encoding="utf-8", newline="")
+    correction = _ingest(
+        runner,
+        correction_source,
+        market_date=date(2026, 8, 18),
+        receipt=datetime(2026, 8, 22, tzinfo=UTC),
+        multi_date_container=True,
+    )
+    assert correction["version"] == 2
+    assert correction["supersedes_event_id"] == first["event_id"]
+    assert correction["normalized_date_slice_sha256"] != first["normalized_date_slice_sha256"]
+    session = runner._session()
+    assert session is not None
+    assert len(runner._manual_runs(session)) == 2
+    audits = list(
+        db.scalars(
+            select(AuditEvent).where(
+                AuditEvent.event_type == "data_import.activated",
+                AuditEvent.entity_type == "paper_session_run",
+            )
+        )
+    )
+    assert len(audits) == 2
 
 
 @pytest.mark.parametrize("suffix", [".csv", ".html"])
@@ -539,6 +811,9 @@ def test_manual_ingest_preserves_hashes_and_normalizes_all_25_symbols(
     assert first["event_id"] == second["event_id"]
     assert first["raw_sha256"] == hashlib.sha256(raw).hexdigest()
     assert first["evidence_class"] == MANUAL_EVIDENCE_CLASS
+    assert first["schema"] == "minimal_v1_manual_eod_evidence_v1"
+    assert "source_container_kind" not in first
+    assert "normalized_date_slice_sha256" not in first
     assert first["adjustment_grain"] == "raw_unadjusted"
     assert first["eligible_symbols"] == list(EXPANDED_UNIVERSE)
     assert first["missing_symbols"] == []

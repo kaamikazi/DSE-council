@@ -71,7 +71,9 @@ MANUAL_ATTESTATION = (
     "had completed, and these observations were visible when I acquired it."
 )
 MANUAL_PARSER_VERSION = "dse_public_eod_manual_v2"
+MULTI_DATE_MANUAL_PARSER_VERSION = "dse_public_eod_manual_v3"
 MANUAL_EVIDENCE_CLASS = "FORWARD_OPERATOR_ATTESTED"
+MULTI_DATE_SOURCE_CONTAINER = "MULTI_DATE_SOURCE_CONTAINER"
 MANUAL_INGEST_RUN_TYPE = "manual_forward_ingest"
 MANUAL_INGEST_RELATIVE_PATH = Path("data/process-state/minimal_v1_forward")
 MANUAL_FILE_SUFFIXES = {".csv", ".htm", ".html"}
@@ -88,6 +90,21 @@ _DSE_REQUIRED_COLUMNS = {
     "close": "CLOSEP*",
     "volume": "VOLUME",
 }
+_DSE_LOGICAL_COLUMNS = (
+    "DATE",
+    "TRADING CODE",
+    "LTP*",
+    "HIGH",
+    "LOW",
+    "OPENP*",
+    "CLOSEP*",
+    "YCP",
+    "TRADE",
+    "VALUE (mn)",
+    "VOLUME",
+)
+_DSE_DECIMAL_COLUMNS = ("LTP*", "HIGH", "LOW", "OPENP*", "CLOSEP*", "YCP", "VALUE (mn)")
+_DSE_INTEGER_COLUMNS = ("TRADE", "VOLUME")
 
 
 class ForwardValidationError(RuntimeError):
@@ -140,6 +157,17 @@ class _DSEHTMLTableParser(HTMLParser):
 
 def _canonical_json_bytes(value: Any) -> bytes:
     return (json.dumps(value, sort_keys=True, separators=(",", ":"), default=str) + "\n").encode()
+
+
+def _canonical_logical_rows_bytes(rows: Sequence[Mapping[str, str]]) -> bytes:
+    ordered = sorted(rows, key=lambda row: (row["DATE"], row["TRADING CODE"]))
+    return (
+        json.dumps(ordered, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+    ).encode()
+
+
+def _canonical_source_cell(value: str) -> str:
+    return " ".join(value.split())
 
 
 def _file_sha256(path: Path) -> str:
@@ -201,6 +229,16 @@ def _volume_cell(value: str, *, symbol: str) -> int:
         raise ForwardValidationError(f"Invalid volume for {symbol}") from exc
     if parsed < 0:
         raise ForwardValidationError(f"Invalid volume for {symbol}")
+    return parsed
+
+
+def _integer_cell(value: str, *, field: str, symbol: str) -> int:
+    try:
+        parsed = int(value.replace(",", ""))
+    except ValueError as exc:
+        raise ForwardValidationError(f"Invalid {field} for {symbol}") from exc
+    if parsed < 0:
+        raise ForwardValidationError(f"Invalid {field} for {symbol}")
     return parsed
 
 
@@ -623,6 +661,107 @@ class ForwardPaperValidationRunner:
             )
         return populated[0]
 
+    @staticmethod
+    def _parse_manual_container(
+        raw: bytes, suffix: str, claimed_market_date: date
+    ) -> dict[str, Any]:
+        populated: list[dict[str, Any]] = []
+        for rows in _candidate_tables(raw, suffix):
+            header_index = next(
+                (
+                    index
+                    for index, row in enumerate(rows)
+                    if set(_DSE_LOGICAL_COLUMNS).issubset(set(row))
+                ),
+                None,
+            )
+            if header_index is None:
+                raise ForwardValidationError("Official DSE EOD logical columns are missing")
+            header = rows[header_index]
+            if len(header) != len(set(header)):
+                raise ForwardValidationError("Official DSE EOD header contains duplicate columns")
+            positions = {column: header.index(column) for column in _DSE_LOGICAL_COLUMNS}
+            source_rows: list[list[str]] = []
+            logical_rows: list[dict[str, str]] = []
+            pairs: set[tuple[date, str]] = set()
+            rows_by_date: dict[str, int] = {}
+            rows_for_date: list[list[str]] = []
+            for row_number, row in enumerate(rows[header_index + 1 :], header_index + 2):
+                if not any(cell.strip() for cell in row):
+                    continue
+                if len(row) < len(header):
+                    raise ForwardValidationError(f"Malformed DSE row {row_number}")
+                date_text = _canonical_source_cell(row[positions["DATE"]])
+                try:
+                    row_date = date.fromisoformat(date_text)
+                except ValueError as exc:
+                    raise ForwardValidationError(
+                        f"Invalid market date on row {row_number}"
+                    ) from exc
+                symbol = _canonical_source_cell(row[positions["TRADING CODE"]]).upper()
+                if not _DSE_SYMBOL.fullmatch(symbol):
+                    raise ForwardValidationError(f"Invalid DSE symbol on row {row_number}")
+                pair = (row_date, symbol)
+                if pair in pairs:
+                    raise ForwardValidationError(
+                        f"Duplicate DSE date/code pair: {row_date.isoformat()} {symbol}"
+                    )
+                pairs.add(pair)
+                canonical = {
+                    column: _canonical_source_cell(row[positions[column]])
+                    for column in _DSE_LOGICAL_COLUMNS
+                }
+                canonical["DATE"] = row_date.isoformat()
+                canonical["TRADING CODE"] = symbol
+                for column in _DSE_DECIMAL_COLUMNS:
+                    _decimal_cell(canonical[column], field=column, symbol=symbol)
+                for column in _DSE_INTEGER_COLUMNS:
+                    _integer_cell(canonical[column], field=column, symbol=symbol)
+                logical_rows.append(canonical)
+                source_rows.append(row)
+                key = row_date.isoformat()
+                rows_by_date[key] = rows_by_date.get(key, 0) + 1
+                if row_date == claimed_market_date:
+                    rows_for_date.append(row)
+            if not source_rows:
+                continue
+            logical_bytes = _canonical_logical_rows_bytes(logical_rows)
+            slice_rows = [
+                row for row in logical_rows if row["DATE"] == claimed_market_date.isoformat()
+            ]
+            if not slice_rows:
+                raise ForwardValidationError(
+                    f"Requested market date is absent from source container: {claimed_market_date}"
+                )
+            slice_bytes = _canonical_logical_rows_bytes(slice_rows)
+            parsed_slice = ForwardPaperValidationRunner._parse_manual_table(
+                [header, *rows_for_date], claimed_market_date
+            )
+            if parsed_slice is None:
+                raise ForwardValidationError("Requested market-date slice contains no observations")
+            populated.append(
+                {
+                    **parsed_slice,
+                    "source_container_kind": MULTI_DATE_SOURCE_CONTAINER,
+                    "logical_container_bytes": logical_bytes,
+                    "logical_container_sha256": hashlib.sha256(logical_bytes).hexdigest(),
+                    "contained_market_dates": sorted(rows_by_date),
+                    "source_rows_by_market_date": dict(sorted(rows_by_date.items())),
+                    "source_table_schema": [_canonical_source_cell(cell) for cell in header],
+                    "date_slice_bytes": slice_bytes,
+                    "normalized_date_slice_sha256": hashlib.sha256(slice_bytes).hexdigest(),
+                    "slice_market_date": claimed_market_date.isoformat(),
+                    "slice_row_count": len(slice_rows),
+                }
+            )
+        if not populated:
+            raise ForwardValidationError("Official DSE EOD file contains no observations")
+        if len(populated) != 1:
+            raise ForwardValidationError(
+                "Official DSE EOD HTML contains ambiguous populated matching tables"
+            )
+        return populated[0]
+
     def _manual_runs(self, session: PaperSession) -> list[PaperSessionRun]:
         return self._runs(session, MANUAL_INGEST_RUN_TYPE)
 
@@ -636,28 +775,45 @@ class ForwardPaperValidationRunner:
         )
         if existing is not None:
             return
+        new_state = {
+            "evidence_class": MANUAL_EVIDENCE_CLASS,
+            "market_date": metrics["market_date"],
+            "raw_sha256": metrics["raw_sha256"],
+            "normalized_sha256": metrics["normalized_sha256"],
+            "row_count": metrics["source_row_count"],
+            "trading_effect": False,
+        }
+        metadata = {
+            "source_identity": metrics["source_identity"],
+            "operator_attestation": metrics["operator_attestation"],
+            "receipt_timestamp": metrics["receipt_timestamp"],
+            "timestamp_provenance": "operator_attested",
+            "exchange_verified": False,
+            "automated_provider_certified": False,
+        }
+        if metrics.get("source_container_kind") == MULTI_DATE_SOURCE_CONTAINER:
+            new_state.update(
+                {
+                    "source_container_kind": MULTI_DATE_SOURCE_CONTAINER,
+                    "logical_container_sha256": metrics["logical_container_sha256"],
+                    "normalized_date_slice_sha256": metrics["normalized_date_slice_sha256"],
+                }
+            )
+            metadata.update(
+                {
+                    "contained_market_dates": metrics["contained_market_dates"],
+                    "raw_source_received_at": metrics["raw_source_received_at"],
+                    "ingestion_received_at": metrics["ingestion_received_at"],
+                }
+            )
         append_audit(
             self.db,
             actor="operator",
             event_type="data_import.activated",
             entity_type="paper_session_run",
             entity_id=event_id,
-            new_state={
-                "evidence_class": MANUAL_EVIDENCE_CLASS,
-                "market_date": metrics["market_date"],
-                "raw_sha256": metrics["raw_sha256"],
-                "normalized_sha256": metrics["normalized_sha256"],
-                "row_count": metrics["source_row_count"],
-                "trading_effect": False,
-            },
-            metadata={
-                "source_identity": metrics["source_identity"],
-                "operator_attestation": metrics["operator_attestation"],
-                "receipt_timestamp": metrics["receipt_timestamp"],
-                "timestamp_provenance": "operator_attested",
-                "exchange_verified": False,
-                "automated_provider_certified": False,
-            },
+            new_state=new_state,
+            metadata=metadata,
         )
 
     def ingest_manual_eod(
@@ -669,6 +825,7 @@ class ForwardPaperValidationRunner:
         session_completed_at: datetime,
         *,
         receipt_time: datetime | None = None,
+        multi_date_container: bool = False,
     ) -> dict[str, Any]:
         assert_paper_only_safety(self.settings)
         if source_identity != MANUAL_SOURCE_IDENTITY:
@@ -712,6 +869,11 @@ class ForwardPaperValidationRunner:
             )
         identity = cast(dict[str, Any], startup["strategy"])
         self.ensure_session(identity, starting_cash=DEFAULT_STARTING_CASH)
+        parsed = (
+            self._parse_manual_container(raw, suffix, claimed_market_date)
+            if multi_date_container
+            else self._parse_manual_rows(raw, suffix, claimed_market_date)
+        )
         same_hash = next(
             (
                 run
@@ -721,11 +883,15 @@ class ForwardPaperValidationRunner:
             None,
         )
         if same_hash is not None:
-            if same_hash.metrics.get("market_date") != claimed_market_date.isoformat():
+            if (
+                same_hash.metrics.get("market_date") != claimed_market_date.isoformat()
+                and not multi_date_container
+            ):
                 raise ForwardValidationError("Raw snapshot was previously bound to another date")
-            self._load_manual_observation(same_hash, now=receipt)
-            self._ensure_manual_audit(str(same_hash.metrics["event_id"]), same_hash.metrics)
-            return same_hash.metrics
+            if same_hash.metrics.get("market_date") == claimed_market_date.isoformat():
+                self._load_manual_observation(same_hash, now=receipt)
+                self._ensure_manual_audit(str(same_hash.metrics["event_id"]), same_hash.metrics)
+                return same_hash.metrics
         boundary = self._implementation_boundary()
         boundary_time = datetime.fromisoformat(boundary["committed_at"])
         if session_completed_at.tzinfo is None or session_completed_at.utcoffset() is None:
@@ -741,10 +907,12 @@ class ForwardPaperValidationRunner:
             raise ForwardValidationError(
                 "Attested session completion cannot be after local receipt"
             )
-        parsed = self._parse_manual_rows(raw, suffix, claimed_market_date)
+        parser_version = (
+            MULTI_DATE_MANUAL_PARSER_VERSION if multi_date_container else MANUAL_PARSER_VERSION
+        )
         normalized = {
             "schema": "minimal_v1_manual_eod_v1",
-            "parser_version": MANUAL_PARSER_VERSION,
+            "parser_version": parser_version,
             "evidence_class": MANUAL_EVIDENCE_CLASS,
             "source_identity": source_identity,
             "market_date": claimed_market_date.isoformat(),
@@ -753,6 +921,23 @@ class ForwardPaperValidationRunner:
         }
         normalized_bytes = _canonical_json_bytes(normalized)
         normalized_sha256 = hashlib.sha256(normalized_bytes).hexdigest()
+        if multi_date_container:
+            logical_duplicate = next(
+                (
+                    run
+                    for run in self._manual_runs(session)
+                    if run.metrics.get("market_date") == claimed_market_date.isoformat()
+                    and run.metrics.get("normalized_date_slice_sha256")
+                    == parsed["normalized_date_slice_sha256"]
+                ),
+                None,
+            )
+            if logical_duplicate is not None:
+                self._load_manual_observation(logical_duplicate, now=receipt)
+                self._ensure_manual_audit(
+                    str(logical_duplicate.metrics["event_id"]), logical_duplicate.metrics
+                )
+                return logical_duplicate.metrics
         prior_versions = [
             run
             for run in self._manual_runs(session)
@@ -783,9 +968,27 @@ class ForwardPaperValidationRunner:
         relative_raw = raw_path.relative_to(self.repository_root).as_posix()
         relative_normalized = normalized_path.relative_to(self.repository_root).as_posix()
         relative_evidence = evidence_path.relative_to(self.repository_root).as_posix()
-        availability = max(session_completed_at.astimezone(UTC), receipt)
+        raw_source_received_at = receipt
+        if multi_date_container:
+            prior_raw_receipts = [
+                datetime.fromisoformat(
+                    str(
+                        run.metrics.get("raw_source_received_at")
+                        or run.metrics["receipt_timestamp"]
+                    )
+                ).astimezone(UTC)
+                for run in self._manual_runs(session)
+                if run.metrics.get("raw_sha256") == raw_sha256
+            ]
+            if prior_raw_receipts:
+                raw_source_received_at = min(prior_raw_receipts)
+        availability = max(session_completed_at.astimezone(UTC), raw_source_received_at, receipt)
         evidence = {
-            "schema": "minimal_v1_manual_eod_evidence_v1",
+            "schema": (
+                "minimal_v1_manual_eod_evidence_v2"
+                if multi_date_container
+                else "minimal_v1_manual_eod_evidence_v1"
+            ),
             "event_id": event_id,
             "evidence_class": MANUAL_EVIDENCE_CLASS,
             "market_date": claimed_market_date.isoformat(),
@@ -798,7 +1001,7 @@ class ForwardPaperValidationRunner:
             "raw_snapshot_relative_path": relative_raw,
             "normalized_sha256": normalized_sha256,
             "normalized_relative_path": relative_normalized,
-            "parser_version": MANUAL_PARSER_VERSION,
+            "parser_version": parser_version,
             "operator_attestation": operator_attestation,
             "session_completed_at": session_completed_at.astimezone(UTC).isoformat(),
             "receipt_timestamp": receipt.isoformat(),
@@ -816,9 +1019,36 @@ class ForwardPaperValidationRunner:
             "automated_provider_certified": False,
             "trading_effect": False,
         }
+        if multi_date_container:
+            logical_container_path = evidence_dir / "logical_container.json"
+            date_slice_path = evidence_dir / "date_slice.json"
+            evidence.update(
+                {
+                    "source_container_kind": MULTI_DATE_SOURCE_CONTAINER,
+                    "raw_source_sha256": raw_sha256,
+                    "raw_source_received_at": raw_source_received_at.isoformat(),
+                    "ingestion_received_at": receipt.isoformat(),
+                    "logical_container_sha256": parsed["logical_container_sha256"],
+                    "logical_container_relative_path": logical_container_path.relative_to(
+                        self.repository_root
+                    ).as_posix(),
+                    "contained_market_dates": parsed["contained_market_dates"],
+                    "source_rows_by_market_date": parsed["source_rows_by_market_date"],
+                    "source_table_schema": parsed["source_table_schema"],
+                    "normalized_date_slice_sha256": parsed["normalized_date_slice_sha256"],
+                    "date_slice_relative_path": date_slice_path.relative_to(
+                        self.repository_root
+                    ).as_posix(),
+                    "slice_market_date": parsed["slice_market_date"],
+                    "slice_row_count": parsed["slice_row_count"],
+                }
+            )
         evidence_bytes = _canonical_json_bytes(evidence)
         _write_immutable(raw_path, raw)
         _write_immutable(normalized_path, normalized_bytes)
+        if multi_date_container:
+            _write_immutable(logical_container_path, parsed["logical_container_bytes"])
+            _write_immutable(date_slice_path, parsed["date_slice_bytes"])
         _write_immutable(evidence_path, evidence_bytes)
         metrics = {
             **evidence,
@@ -991,6 +1221,25 @@ class ForwardPaperValidationRunner:
         normalized_bytes = normalized_path.read_bytes()
         if hashlib.sha256(normalized_bytes).hexdigest() != metrics.get("normalized_sha256"):
             raise ForwardValidationError("Normalized manual payload hash mismatch")
+        if metrics.get("source_container_kind") == MULTI_DATE_SOURCE_CONTAINER:
+            logical_path = self._resolved_evidence_path(
+                metrics.get("logical_container_relative_path")
+            )
+            slice_path = self._resolved_evidence_path(metrics.get("date_slice_relative_path"))
+            for path, expected_hash, label in (
+                (
+                    logical_path,
+                    metrics.get("logical_container_sha256"),
+                    "Logical source container",
+                ),
+                (
+                    slice_path,
+                    metrics.get("normalized_date_slice_sha256"),
+                    "Normalized date slice",
+                ),
+            ):
+                if not path.is_file() or _file_sha256(path) != expected_hash:
+                    raise ForwardValidationError(f"{label} hash mismatch")
         try:
             normalized = cast(dict[str, Any], json.loads(normalized_bytes))
             evidence = cast(dict[str, Any], json.loads(evidence_path.read_bytes()))
