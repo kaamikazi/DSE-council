@@ -20,6 +20,7 @@ from app.services.watchtower import (
 from app.services.watchtower_instrument_master import (
     build_local_instrument_master,
     parse_company_listing_html,
+    parse_company_profile_html,
     parse_industry_listing_html,
 )
 
@@ -161,7 +162,10 @@ def test_exact_code_build_is_partial_deterministic_hashed_and_network_free(
     assert provenance.read_bytes() == first_provenance
     assert first.exact_code_sector_joins == 0
     assert first.record_conflicts == 0
-    assert all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in source_hashes.items())
+    assert all(
+        hashlib.sha256(path.read_bytes()).hexdigest() == digest
+        for path, digest in source_hashes.items()
+    )
     loaded = load_instrument_master(master)
     assert set(loaded) == {"ABC", "XYZ"}
     assert loaded["ABC"].company_name == "ABC Limited"
@@ -271,3 +275,58 @@ def test_unverified_raw_anomaly_requests_profile_but_cannot_enter_verified_ranki
         "listing_status",
         "observed_at",
     ]
+
+
+def test_profile_parser_and_builder_use_only_explicit_exact_code_fields(
+    tmp_path: Path,
+) -> None:
+    evidence = tmp_path / "Market evidence" / "instrument master"
+    evidence.parent.mkdir()
+    _write_sources(
+        evidence,
+        company_entries=[("ABC", "ABC Limited")],
+        declared_count=1,
+        industries=[("13", "Engineering", 1)],
+    )
+    profiles = tmp_path / "Market evidence" / "profiles"
+    profiles.mkdir()
+    profile = profiles / "opaque-profile.html"
+    profile.write_text(
+        "<html><title>Official company details</title><table>"
+        "<tr><td>Trading Code</td><td>ABC</td></tr>"
+        "<tr><td>Company Name</td><td>ABC Limited</td></tr>"
+        "<tr><td>Sector</td><td>Engineering</td></tr>"
+        "<tr><td>Instrument Type</td><td>Equity</td></tr>"
+        "<tr><td>Market Category</td><td>A</td></tr>"
+        "<tr><td>Listing Status</td><td>Active</td></tr>"
+        "<tr><td>Marketing Description</td><td>Do not infer from this prose</td></tr>"
+        "</table></html>",
+        encoding="utf-8",
+    )
+    parsed = parse_company_profile_html(profile.read_text(encoding="utf-8"))
+    assert parsed.trading_code == "ABC"
+    assert parsed.instrument_type == "EQUITY"
+    assert parsed.conflicts == ()
+
+    master = tmp_path / "master.csv"
+    provenance = tmp_path / "master.provenance.json"
+    result = build_local_instrument_master(
+        evidence_directory=evidence,
+        instrument_master_path=master,
+        provenance_path=provenance,
+        repository_root=tmp_path,
+        market_evidence_directory=tmp_path / "Market evidence",
+    )
+    loaded = load_instrument_master(master)["ABC"]
+    payload = json.loads(provenance.read_text(encoding="utf-8"))
+
+    assert loaded.company_name == "ABC Limited"
+    assert loaded.sector == "Engineering"
+    assert loaded.instrument_type == "EQUITY"
+    assert loaded.market_category == "A"
+    assert loaded.listing_status == "ACTIVE"
+    assert loaded.observed_at == ""
+    assert loaded.verification_status.value == "UNVERIFIED_INSTRUMENT"
+    assert result.master_rows == 1
+    assert payload["summary"]["profile_pages_extracted"] == 1
+    assert payload["records"]["ABC"]["missing_fields"] == ["observed_at"]

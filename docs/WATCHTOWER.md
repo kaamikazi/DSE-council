@@ -1,117 +1,145 @@
-# DSE Watchtower v0.2
+# DSE Watchtower v0.3
 
-Watchtower is a local-only, paper-research scanner. It answers which securities deserve
-human investigation and why. It does not produce orders, fills, transactions, portfolio
-effects, expected returns, profit probabilities, or recommendations.
+Watchtower is a local-only market-intelligence research scanner. It asks which verified
+DSE equities are behaving unusually, what time-valid local evidence exists, and what a
+human should investigate. It cannot create orders, fills, transactions, positions,
+allocations, expected returns, or recommendations.
 
-## Architecture
+## Small architecture and evidence boundary
 
-`app.services.watchtower` reads immutable operator-owned DSE Day End HTML/CSV files, an
-local official company/industry pages, an optional manual instrument master, and optional
-manual event evidence. It computes only deterministic price/activity anomalies, applies a
-transparent attention score, and writes one JSON, one CSV, and one Markdown report.
-`app.watchtower_cli` remains the only entrypoint.
+`app.services.watchtower` owns the read-only evidence index, multi-file Day End history,
+16-feature calculation, deterministic attention score, investigation queue, and exactly
+three reports: JSON, CSV, and Markdown. `app.services.watchtower_instrument_master` owns
+exact-code extraction from saved official listing/profile pages. `app.watchtower_cli` is
+the only entrypoint. There is no Watchtower database, migration, network client, broker,
+worker, crawler, or UI.
 
-The service reuses the existing forward-ingest HTML table extractor. It does not construct
-the forward runner, open a database session, import a broker, or change forward evidence.
-The operational SQLite file is only hashed before and after a run.
+Operator-owned raw evidence can be placed under:
 
-## Run
+- `End of day`
+- `Market evidence/instrument master`
+- `Market evidence/profiles`
+- `Market evidence/history`
+- `Market evidence/events`
+
+Only `End of day` is required. Missing directories are not fetched. Raw files are never
+rewritten. The canonical JSON report embeds a deterministic evidence-vault index with the
+portable path, SHA-256, byte size, detected dates/codes, provenance class, parser result,
+validation status, conflicts, observation-time fields, and research usability. Filesystem
+modification time is never represented as publication or receipt time.
+
+Each Day End file is identified from content, not filename. Watchtower enumerates table
+candidates and accepts exactly one populated table containing exactly one market date.
+Equivalent same-date content is deterministically deduplicated. Different same-date
+content becomes `MARKET_DATE_SOURCE_CONFLICT`; every source is preserved and that date is
+excluded. A file containing multiple market dates is ambiguous and rejected fail-closed.
+
+## Historical research is not forward evidence
+
+A manually acquired older Day End page is `HISTORICAL_RESEARCH_EVIDENCE`. It may improve a
+Watchtower baseline, but it is never inserted into the frozen strategy's genuine forward
+evidence. Market date and acquisition/receipt time are different facts. When receipt time
+is known, the operator should preserve it in an attested sidecar or evidence record; an
+unknown receipt time remains null. Watchtower never derives it from file modification time.
+
+To backfill, manually save an official single-date DSE Day End HTML/CSV file beneath
+`Market evidence/history`, retain the raw file unchanged, and rerun the CLI. Review the
+vault validation result and history coverage before relying on the new baseline.
+
+## Identity verification
+
+The master statuses remain `VERIFIED_EQUITY`, `UNVERIFIED_INSTRUMENT`, and `NON_EQUITY`.
+Official company profiles are parsed only from explicit labeled fields and joined by exact
+trading code. There are no fuzzy joins, name inference, sector guesses, or "looks like an
+equity" rules. Conflicting exact evidence remains nonactionable.
+
+The conservative gate is unchanged: verified ordinary equity requires explicit local
+official company name, sector, equity type, market category, listing status, a timezone-
+aware operator-attested observation time, and source reference. Current local evidence
+does not justify removing any field from that gate. Profile-on-demand is limited to current
+raw anomalies scoring at least 4; quiet unverified instruments create no immediate request.
+
+## History and features
+
+Universe size is dynamic. Per-code history records first/latest observation, source-present
+count, temporary absence, and return after absence using only neutral labels
+`FIRST_OBSERVED`, `NOT_SOURCE_PRESENT`, and `RETURNED_TO_SOURCE`. Watchtower never infers an
+IPO, delisting, suspension, or transfer. It retains raw/unadjusted official observations,
+does not forward-fill, synthesize bars, replace no-trade rows, or infer adjusted prices.
+
+The 16 latest-session features are daily return, opening gap, intraday range, volume/trade-
+count/traded-value multiples, robust return/volume z-scores, trailing realized volatility,
+volatility expansion, 20- and 60-session high/low observations, source-presence frequency,
+and traded-session frequency. Trailing calculations use at most 60 eligible prior usable
+observations and exclude the current session. Multiples and robust statistics require 40
+prior usable observations; 20-session observations require 20 and 60-session observations
+require 60. Realized volatility is the population standard deviation of up to 60 prior raw
+daily returns and requires 40. Median and MAD are used for robust baselines. If MAD is zero,
+the robust z-score is zero only when the current value equals the median; otherwise it is
+unavailable. No division yields infinity.
+
+Every feature reports one readiness state: `READY`, `INSUFFICIENT_HISTORY`,
+`DATA_QUALITY_BLOCKED`, or `COMPARABILITY_UNKNOWN`. Cross-session raw-price features remain
+`COMPARABILITY_UNKNOWN` without sufficient local corporate-action evidence. A price gap
+never proves an action. Official manual action records may preserve event/effective/ex/
+record dates and source hash, but Watchtower creates no adjustment factor.
+
+## Frozen attention score
+
+The score is visible observable-anomaly severity, not confidence, alpha, expected return,
+or a trade score. Events never change it. Thresholds are predeclared and are not tuned to
+profit:
+
+| Component | 1 point | 2 points | 3 points |
+| --- | ---: | ---: | ---: |
+| absolute daily return | >=5% | >=7.5% | >=10% |
+| absolute opening gap | >=3% | >=5% | — |
+| intraday range | >=5% | >=8% | — |
+| each activity multiple | >=2x | >=5x | >=10x |
+| each absolute robust z-score | >=3 | >=4 | >=5 |
+| volatility expansion | >=2x | >=3x | >=5x |
+| 20-session high or low | yes | — | — |
+
+Score 4–7 is `WATCH`; score 8+ is `HIGH_ATTENTION`. Only a verified active equity with
+sufficient feature history is candidate-eligible. An unverified code keeps its raw score
+but is metadata-blocked. No grid search, profit optimization, Sharpe optimization, or
+hindsight threshold selection is permitted.
+
+## Events and investigation queue
+
+`config/watchtower_events.json` is a manual JSON array. Required fields are `trading_code`,
+`event_type`, `event_time`, `publication_time`, `observed_at`, `source_tier`,
+`source_reference`, `short_factual_summary`, and `contradiction_flag`. Optional fields are
+`available_at` (which must equal the later of publication and observation), `source_sha256`,
+`effective_date`, `ex_date`, and `record_date`. All datetimes require offsets.
+
+Trust tiers are A (DSE/BSEC/issuer-filed), B (audited/issuer releases), C (established
+business publications), D (secondary providers), and E (social/rumour). Context states are
+`NO_EVENT_EVIDENCE`, `OFFICIAL_EVENT_PRESENT`, `NEWS_CONTEXT_PRESENT`,
+`CONTRADICTORY_EVIDENCE`, and `RUMOUR_ONLY`. Context never implies causality. Tier E cannot
+raise the statistical score or label.
+
+The human investigation queue can request verified-anomaly review, identity verification,
+event context, corporate-action checks, or source-conflict review. Every item states what is
+available, what is missing, and any already-preserved local official reference. It is not a
+trade queue and performs no fetch.
+
+## Run and operator workflow
 
 From `backend`:
-
-```powershell
-.\.venv\Scripts\python.exe -m app.watchtower_cli
-```
-
-To rebuild the master from manually saved local official pages before scanning:
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.watchtower_cli --refresh-instrument-master
 ```
 
-Defaults:
+Defaults are the local evidence roots above, `config/watchtower_instrument_master.csv`,
+`config/watchtower_instrument_master.provenance.json`, `config/watchtower_events.json`, and
+`reports/watchtower/v0.3.0/YYYY-MM-DD`. Existing artifacts are accepted only when byte-
+identical; different same-date output is not overwritten.
 
-- Day End inputs: `End of day`
-- Instrument master: `config/watchtower_instrument_master.csv`
-- Instrument provenance: `config/watchtower_instrument_master.provenance.json`
-- Instrument evidence: `Market evidence/instrument master`
-- Events: `config/watchtower_events.json`
-- Reports: `reports/watchtower/v0.2.0/YYYY-MM-DD`
-
-Existing report files are reused only when byte-identical. Watchtower refuses to overwrite
-a different report for the same date.
-
-## Instrument-master contract
-
-The CSV header is:
-
-```text
-trading_code,company_name,sector,instrument_type,market_category,listing_status,observed_at,source_reference,verification_status
-```
-
-`verification_status` must be one of `VERIFIED_EQUITY`, `UNVERIFIED_INSTRUMENT`, or
-`NON_EQUITY`. A verified equity requires an equity instrument type, company, sector,
-category, listing status, timezone-aware observation time, and official source reference.
-Unknown values remain empty; the scanner never infers them. Company-list presence and Day
-End presence do not prove ordinary-equity status. Only records with explicit official
-evidence for all required fields may become `VERIFIED_EQUITY`.
-
-The local builder discovers page roles from their content rather than filenames. The saved
-company listing can support only exact trading code, displayed company name, and its saved
-official profile link. The saved industry listing is a sector-count summary; it does not
-contain code-to-sector membership, so Watchtower performs zero sector joins from that page.
-Duplicate or disagreeing exact-code evidence becomes an internal
-`VERIFICATION_CONFLICT` and remains nonactionable.
-
-For verification enrichment the operator must manually save:
-
-1. `https://www.dsebd.org/company_listing.php`
-2. `https://www.dsebd.org/by_industrylisting.php`
-3. Relevant official DSE company profile pages used to verify instrument type, category,
-   sector, and listing status
-
-Watchtower does not fetch these pages. After raw anomalies are computed, the JSON and
-Markdown reports list `PROFILE_EVIDENCE_REQUIRED` requests with exact anomaly facts, a
-saved profile reference when available, and the fields still missing. Verified watchlist
-ranking and unverified raw-anomaly ranking are always separate.
-
-## Manual event-evidence contract
-
-`config/watchtower_events.json` is a JSON array. Each object contains:
-
-```json
-{
-  "trading_code": "EXAMPLE",
-  "event_type": "earnings",
-  "event_time": "2026-08-13T10:00:00+06:00",
-  "publication_time": "2026-08-13T14:30:00+06:00",
-  "observed_at": "2026-08-13T15:00:00+06:00",
-  "source_tier": "A",
-  "source_reference": "local file or official URL reference",
-  "short_factual_summary": "Factual operator-entered summary.",
-  "contradiction_flag": false
-}
-```
-
-Events never change the attention score or report label and never prove causality. Tier E
-evidence is displayed as rumour-only investigation context.
-
-## Feature and scoring policy
-
-Daily return, opening gap, and intraday range use the current official row and YCP when the
-row is usable. Trailing multiples, robust z-scores, volatility expansion, and breakouts use
-up to 60 prior usable sessions and require 40. Baselines use medians and MAD where relevant.
-Zero baselines return an unavailable feature instead of dividing by zero.
-
-The attention score is a sum of visible, predeclared anomaly-severity points. It is not
-alpha, expected return, profit probability, or AI confidence. Unverified instruments can
-have observable raw anomalies but can only receive `DATA_ISSUE`, never `WATCH` or
-`HIGH_ATTENTION`.
-
-## Safety boundary
-
-Watchtower is fixed to the conceptual safety state:
+The operational SQLite file is only hashed before and after. Track A's frozen strategy,
+25-symbol data, forward evidence, paper account, orders, fills, transactions, and
+qualification state are outside Watchtower. The fixed safety state is:
 
 ```text
 TRADING_MODE=paper
@@ -119,5 +147,4 @@ LIVE_TRADING_ENABLED=false
 BROKER_ADAPTER=disabled
 ```
 
-It has no network client, database writes, migrations, broker imports, credential access,
-order path, fill path, transaction path, workers, queues, or autonomous browsing.
+No credentials, OTP, Fortune login, live account, live order, or real-money effect is used.

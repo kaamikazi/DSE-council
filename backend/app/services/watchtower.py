@@ -7,7 +7,8 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from enum import StrEnum
@@ -16,9 +17,14 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.services.forward_paper_validation import _candidate_tables
-from app.services.watchtower_instrument_master import load_instrument_provenance
+from app.services.watchtower_instrument_master import (
+    load_instrument_provenance,
+    parse_company_listing_html,
+    parse_company_profile_html,
+    parse_industry_listing_html,
+)
 
-WATCHTOWER_SCHEMA = "dse_watchtower@0.2.0"
+WATCHTOWER_SCHEMA = "dse_watchtower@0.3.0"
 REPORT_LABELS = {
     "NORMAL",
     "WATCH",
@@ -64,6 +70,24 @@ DAY_END_COLUMNS = {
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9().&_-]{1,32}$")
 TRAILING_WINDOW = 60
 MINIMUM_HISTORY = 40
+FEATURE_NAMES = (
+    "daily_return_pct",
+    "opening_gap_pct",
+    "intraday_range_pct",
+    "volume_multiple",
+    "trade_count_multiple",
+    "traded_value_multiple",
+    "robust_return_z",
+    "robust_volume_z",
+    "trailing_realized_volatility_pct",
+    "volatility_expansion",
+    "high_20_observation",
+    "low_20_observation",
+    "high_60_observation",
+    "low_60_observation",
+    "source_presence_frequency",
+    "traded_session_frequency",
+)
 DHaka = ZoneInfo("Asia/Dhaka")
 
 
@@ -89,6 +113,13 @@ class FeatureStatus(StrEnum):
     INSUFFICIENT_HISTORY = "INSUFFICIENT_HISTORY"
 
 
+class FeatureReadiness(StrEnum):
+    READY = "READY"
+    INSUFFICIENT_HISTORY = "INSUFFICIENT_HISTORY"
+    DATA_QUALITY_BLOCKED = "DATA_QUALITY_BLOCKED"
+    COMPARABILITY_UNKNOWN = "COMPARABILITY_UNKNOWN"
+
+
 FeatureScalar = Decimal | str
 
 
@@ -98,6 +129,7 @@ class Feature:
     value: FeatureScalar | None = None
     unit: str | None = None
     reason: str | None = None
+    readiness: FeatureReadiness = FeatureReadiness.READY
 
     def payload(self) -> dict[str, str | None]:
         value = _decimal_text(self.value) if isinstance(self.value, Decimal) else self.value
@@ -106,6 +138,7 @@ class Feature:
             "value": value,
             "unit": self.unit,
             "reason": self.reason,
+            "readiness": self.readiness.value,
         }
 
 
@@ -158,10 +191,42 @@ class EventEvidence:
     source_reference: str
     short_factual_summary: str
     contradiction_flag: bool
+    source_sha256: str | None = None
+    effective_date: date | None = None
+    ex_date: date | None = None
+    record_date: date | None = None
 
     @property
     def available_at(self) -> datetime:
         return max(self.publication_time, self.observed_at)
+
+
+@dataclass(frozen=True)
+class DayEndFileInspection:
+    source_path: Path
+    source_sha256: str
+    byte_size: int
+    detected_market_dates: tuple[date, ...]
+    detected_trading_codes: tuple[str, ...]
+    candidate_tables: int
+    parser_result: str
+    validation_status: str
+    conflicts: tuple[str, ...]
+    session: DayEndSession | None
+
+
+@dataclass(frozen=True)
+class LocalHistory:
+    sessions: tuple[DayEndSession, ...]
+    inspections: tuple[DayEndFileInspection, ...]
+    conflicting_dates: tuple[date, ...]
+
+
+@dataclass(frozen=True)
+class EvidenceVault:
+    history: LocalHistory
+    payload: dict[str, Any]
+    source_hashes: dict[Path, str]
 
 
 def _decimal_text(value: Decimal, *, places: int = 6) -> str:
@@ -236,7 +301,9 @@ def _observation_status(
     return DataStatus.USABLE, None
 
 
-def _parse_day_end_table(rows: list[list[str]]) -> tuple[date, tuple[MarketObservation, ...]] | None:
+def _parse_day_end_table(
+    rows: list[list[str]],
+) -> tuple[date, tuple[MarketObservation, ...]] | None:
     required = set(DAY_END_COLUMNS.values())
     header_index = next((index for index, row in enumerate(rows) if required.issubset(row)), None)
     if header_index is None:
@@ -246,7 +313,7 @@ def _parse_day_end_table(rows: list[list[str]]) -> tuple[date, tuple[MarketObser
         raise WatchtowerError("Official DSE Day End header contains duplicate columns")
     positions = {key: header.index(value) for key, value in DAY_END_COLUMNS.items()}
     observations: list[MarketObservation] = []
-    symbols: set[str] = set()
+    observation_keys: set[tuple[date, str]] = set()
     dates: set[date] = set()
     for row_number, row in enumerate(rows[header_index + 1 :], header_index + 2):
         if not any(cell.strip() for cell in row):
@@ -260,9 +327,12 @@ def _parse_day_end_table(rows: list[list[str]]) -> tuple[date, tuple[MarketObser
         trading_code = row[positions["trading_code"]].strip().upper()
         if not SYMBOL_PATTERN.fullmatch(trading_code):
             raise WatchtowerError(f"Invalid trading code on DSE row {row_number}")
-        if trading_code in symbols:
-            raise WatchtowerError(f"Duplicate DSE trading code: {trading_code}")
-        symbols.add(trading_code)
+        observation_key = (market_date, trading_code)
+        if observation_key in observation_keys:
+            raise WatchtowerError(
+                f"Duplicate DSE trading code for {market_date.isoformat()}: {trading_code}"
+            )
+        observation_keys.add(observation_key)
         dates.add(market_date)
         open_price = _parse_decimal(row[positions["open"]], field="open", row_number=row_number)
         high = _parse_decimal(row[positions["high"]], field="high", row_number=row_number)
@@ -315,23 +385,187 @@ def _parse_day_end_table(rows: list[list[str]]) -> tuple[date, tuple[MarketObser
 
 
 def parse_day_end_file(path: Path) -> DayEndSession:
+    inspection = inspect_day_end_file(path)
+    if inspection.session is None:
+        details = "; ".join(inspection.conflicts) or inspection.parser_result
+        raise WatchtowerError(f"Rejected local Day End source: {details}")
+    return inspection.session
+
+
+def _detected_day_end_identity(rows: list[list[str]]) -> tuple[set[date], set[str]]:
+    required = set(DAY_END_COLUMNS.values())
+    header_index = next((index for index, row in enumerate(rows) if required.issubset(row)), None)
+    if header_index is None:
+        return set(), set()
+    header = rows[header_index]
+    date_position = header.index(DAY_END_COLUMNS["date"])
+    code_position = header.index(DAY_END_COLUMNS["trading_code"])
+    dates: set[date] = set()
+    codes: set[str] = set()
+    for row in rows[header_index + 1 :]:
+        if len(row) <= max(date_position, code_position):
+            continue
+        with suppress(ValueError):
+            dates.add(date.fromisoformat(row[date_position].strip()))
+        code = row[code_position].strip().upper()
+        if SYMBOL_PATTERN.fullmatch(code):
+            codes.add(code)
+    return dates, codes
+
+
+def _inspection_conflict(error: WatchtowerError) -> str:
+    message = str(error)
+    if "exactly one market date" in message:
+        return "MULTIPLE_MARKET_DATES"
+    if "Duplicate DSE trading code" in message:
+        return "DUPLICATE_MARKET_DATE_CODE"
+    if "ambiguous populated tables" in message:
+        return "AMBIGUOUS_POPULATED_TABLES"
+    return f"PARSER_REJECTION:{message}"
+
+
+def inspect_day_end_file(path: Path) -> DayEndFileInspection:
     resolved = _resolve_local_file(path, suffixes={".csv", ".htm", ".html"})
     raw = resolved.read_bytes()
     try:
         tables = _candidate_tables(raw, resolved.suffix.lower())
     except RuntimeError as exc:
-        raise WatchtowerError(str(exc)) from exc
-    populated = [parsed for rows in tables if (parsed := _parse_day_end_table(rows)) is not None]
-    if not populated:
-        raise WatchtowerError("Official DSE Day End file contains no observations")
-    if len(populated) != 1:
-        raise WatchtowerError("Official DSE Day End HTML contains ambiguous populated tables")
-    market_date, observations = populated[0]
-    return DayEndSession(
-        market_date=market_date,
+        return DayEndFileInspection(
+            source_path=resolved,
+            source_sha256=hashlib.sha256(raw).hexdigest(),
+            byte_size=len(raw),
+            detected_market_dates=(),
+            detected_trading_codes=(),
+            candidate_tables=0,
+            parser_result="TABLE_EXTRACTION_FAILED",
+            validation_status="INVALID",
+            conflicts=(f"PARSER_REJECTION:{exc}",),
+            session=None,
+        )
+    required = set(DAY_END_COLUMNS.values())
+    candidates = [rows for rows in tables if any(required.issubset(row) for row in rows)]
+    dates: set[date] = set()
+    codes: set[str] = set()
+    populated: list[tuple[date, tuple[MarketObservation, ...]]] = []
+    conflicts: list[str] = []
+    for rows in candidates:
+        found_dates, found_codes = _detected_day_end_identity(rows)
+        dates.update(found_dates)
+        codes.update(found_codes)
+        try:
+            parsed = _parse_day_end_table(rows)
+        except WatchtowerError as exc:
+            conflicts.append(_inspection_conflict(exc))
+            continue
+        if parsed is not None:
+            populated.append(parsed)
+    digest = hashlib.sha256(raw).hexdigest()
+    if len(populated) == 1:
+        market_date, observations = populated[0]
+        session = DayEndSession(
+            market_date=market_date,
+            source_path=resolved,
+            source_sha256=digest,
+            observations=observations,
+        )
+        return DayEndFileInspection(
+            source_path=resolved,
+            source_sha256=digest,
+            byte_size=len(raw),
+            detected_market_dates=(market_date,),
+            detected_trading_codes=tuple(item.trading_code for item in observations),
+            candidate_tables=len(candidates),
+            parser_result="PARSED_SINGLE_MARKET_DATE",
+            validation_status="VALID",
+            conflicts=(),
+            session=session,
+        )
+    if len(populated) > 1:
+        conflicts.append("AMBIGUOUS_POPULATED_TABLES")
+        result = "AMBIGUOUS_POPULATED_TABLES"
+    elif len(dates) > 1:
+        conflicts.append("MULTIPLE_MARKET_DATES")
+        result = "REJECTED_MULTIPLE_MARKET_DATES"
+    elif not candidates:
+        conflicts.append("DAY_END_TABLE_NOT_FOUND")
+        result = "DAY_END_TABLE_NOT_FOUND"
+    else:
+        conflicts.append("NO_VALID_POPULATED_TABLE")
+        result = "NO_VALID_POPULATED_TABLE"
+    return DayEndFileInspection(
         source_path=resolved,
-        source_sha256=hashlib.sha256(raw).hexdigest(),
-        observations=observations,
+        source_sha256=digest,
+        byte_size=len(raw),
+        detected_market_dates=tuple(sorted(dates)),
+        detected_trading_codes=tuple(sorted(codes)),
+        candidate_tables=len(candidates),
+        parser_result=result,
+        validation_status="INVALID",
+        conflicts=tuple(sorted(set(conflicts))),
+        session=None,
+    )
+
+
+def _session_content_sha256(session: DayEndSession) -> str:
+    rows = [
+        (
+            item.market_date.isoformat(),
+            item.trading_code,
+            str(item.open),
+            str(item.high),
+            str(item.low),
+            str(item.close),
+            str(item.ltp),
+            str(item.ycp),
+            item.volume,
+            item.trade_count,
+            str(item.traded_value_mn),
+            item.data_status.value,
+            item.unavailable_reason,
+        )
+        for item in session.observations
+    ]
+    payload = json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def load_local_day_end_history(paths: Sequence[Path]) -> LocalHistory:
+    inspections = [inspect_day_end_file(path) for path in sorted(paths)]
+    by_date: defaultdict[date, list[tuple[int, DayEndSession]]] = defaultdict(list)
+    for index, inspection in enumerate(inspections):
+        if inspection.session is not None:
+            by_date[inspection.session.market_date].append((index, inspection.session))
+    sessions: list[DayEndSession] = []
+    conflicting_dates: list[date] = []
+    for market_date, candidates in sorted(by_date.items()):
+        content_hashes = {_session_content_sha256(session) for _, session in candidates}
+        if len(content_hashes) > 1:
+            conflicting_dates.append(market_date)
+            for index, _session in candidates:
+                inspections[index] = replace(
+                    inspections[index],
+                    parser_result="MARKET_DATE_SOURCE_CONFLICT",
+                    validation_status="CONFLICT",
+                    conflicts=("MARKET_DATE_SOURCE_CONFLICT",),
+                    session=None,
+                )
+            continue
+        primary_index, primary = min(
+            candidates,
+            key=lambda item: (item[1].source_sha256, str(item[1].source_path)),
+        )
+        sessions.append(primary)
+        for index, _session in candidates:
+            if index != primary_index:
+                inspections[index] = replace(
+                    inspections[index],
+                    parser_result="PARSED_EQUIVALENT_DUPLICATE",
+                    session=None,
+                )
+    return LocalHistory(
+        sessions=tuple(sorted(sessions, key=lambda item: item.market_date)),
+        inspections=tuple(inspections),
+        conflicting_dates=tuple(conflicting_dates),
     )
 
 
@@ -349,19 +583,185 @@ def load_day_end_sessions(day_end_directory: Path) -> tuple[DayEndSession, ...]:
     )
     if not paths:
         raise WatchtowerError("No local DSE Day End files were found")
-    sessions = sorted((parse_day_end_file(path) for path in paths), key=lambda item: item.market_date)
-    seen: dict[date, str] = {}
-    unique: list[DayEndSession] = []
-    for session in sessions:
-        prior_hash = seen.get(session.market_date)
-        if prior_hash is not None and prior_hash != session.source_sha256:
-            raise WatchtowerError(
-                f"Conflicting local Day End files exist for {session.market_date.isoformat()}"
+    history = load_local_day_end_history(paths)
+    rejected = [
+        item for item in history.inspections if item.validation_status in {"INVALID", "CONFLICT"}
+    ]
+    if rejected:
+        reasons = sorted({reason for item in rejected for reason in item.conflicts})
+        raise WatchtowerError(f"Local Day End evidence is not fully valid: {', '.join(reasons)}")
+    return history.sessions
+
+
+def _portable_evidence_path(path: Path, repository_root: Path) -> str:
+    try:
+        return path.resolve().relative_to(repository_root.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _regular_files(root: Path | None) -> list[Path]:
+    if root is None or not root.exists():
+        return []
+    resolved = root.resolve(strict=True)
+    if not resolved.is_dir() or resolved.is_symlink():
+        raise WatchtowerError(f"Local evidence root is not a regular directory: {root}")
+    return sorted(
+        path.resolve() for path in resolved.rglob("*") if path.is_file() and not path.is_symlink()
+    )
+
+
+def build_local_evidence_vault(
+    *,
+    day_end_directory: Path,
+    market_evidence_directory: Path | None,
+    event_evidence_path: Path | None,
+    repository_root: Path,
+) -> EvidenceVault:
+    day_end_files = _regular_files(day_end_directory)
+    market_files = _regular_files(market_evidence_directory)
+    event_files = (
+        [event_evidence_path.resolve()]
+        if event_evidence_path is not None
+        and event_evidence_path.is_file()
+        and event_evidence_path.resolve() not in market_files
+        else []
+    )
+    all_files = sorted(set([*day_end_files, *market_files, *event_files]))
+    market_root = market_evidence_directory.resolve() if market_evidence_directory else None
+    day_end_candidates = [
+        path for path in day_end_files if path.suffix.lower() in {".csv", ".htm", ".html"}
+    ]
+    if market_root is not None:
+        day_end_candidates.extend(
+            path
+            for path in market_files
+            if path.suffix.lower() in {".csv", ".htm", ".html"}
+            and "history" in {part.casefold() for part in path.relative_to(market_root).parts}
+        )
+    history = load_local_day_end_history(sorted(set(day_end_candidates)))
+    inspection_by_path = {item.source_path: item for item in history.inspections}
+    source_hashes = {path: _sha256_file(path) for path in all_files}
+    entries: list[dict[str, Any]] = []
+    for path in all_files:
+        relative = _portable_evidence_path(path, repository_root)
+        inspection = inspection_by_path.get(path)
+        if inspection is not None:
+            provenance_class = (
+                "HISTORICAL_RESEARCH_EVIDENCE"
+                if market_root is not None and path.is_relative_to(market_root)
+                else "LOCAL_OFFICIAL_DSE_EVIDENCE"
             )
-        if prior_hash is None:
-            seen[session.market_date] = session.source_sha256
-            unique.append(session)
-    return tuple(unique)
+            entries.append(
+                {
+                    "source_type": "OFFICIAL_DSE_DAY_END",
+                    "path": relative,
+                    "sha256": inspection.source_sha256,
+                    "byte_size": inspection.byte_size,
+                    "detected_market_dates": [
+                        value.isoformat() for value in inspection.detected_market_dates
+                    ],
+                    "detected_trading_codes": list(inspection.detected_trading_codes),
+                    "source_provenance_class": provenance_class,
+                    "parser_result": inspection.parser_result,
+                    "validation_status": inspection.validation_status,
+                    "conflicts": list(inspection.conflicts),
+                    "first_system_observed_at": None,
+                    "semantic_observed_at": None,
+                    "usable_for_research": inspection.session is not None,
+                }
+            )
+            continue
+        source_type = "SAVED_PAGE_SUPPORT_ASSET"
+        provenance_class = "SAVED_PAGE_SUPPORT_ASSET"
+        parser_result = "NOT_APPLICABLE"
+        validation_status = "NOT_APPLICABLE"
+        detected_codes: list[str] = []
+        usable = False
+        if path == (event_evidence_path.resolve() if event_evidence_path else None):
+            source_type = "MANUAL_EVENT_EVIDENCE"
+            provenance_class = "OPERATOR_MANUAL_EVENT_EVIDENCE"
+            parser_result = "EVENT_FILE_DISCOVERED"
+            validation_status = "VALIDATED_DURING_EVENT_LOAD"
+            usable = True
+        elif path.suffix.lower() in {".html", ".htm"}:
+            try:
+                text = path.read_text(encoding="utf-8-sig", errors="strict")
+            except UnicodeError:
+                parser_result = "TEXT_DECODE_FAILED"
+                validation_status = "INVALID"
+            else:
+                company = parse_company_listing_html(text)
+                industry = parse_industry_listing_html(text)
+                profile = parse_company_profile_html(text)
+                if company.records and "Company Listing" in company.title:
+                    source_type = "OFFICIAL_DSE_COMPANY_LISTING"
+                    provenance_class = "LOCAL_OFFICIAL_DSE_EVIDENCE"
+                    parser_result = "PARSED_COMPANY_LISTING"
+                    validation_status = "VALID"
+                    detected_codes = [item.trading_code for item in company.records]
+                    usable = True
+                elif industry.records and "Sector wise Company List" in industry.title:
+                    source_type = "OFFICIAL_DSE_INDUSTRY_SUMMARY"
+                    provenance_class = "LOCAL_OFFICIAL_DSE_EVIDENCE"
+                    parser_result = "PARSED_INDUSTRY_SUMMARY"
+                    validation_status = "VALID"
+                    usable = True
+                elif profile.trading_code is not None:
+                    source_type = "OFFICIAL_DSE_COMPANY_PROFILE"
+                    provenance_class = "LOCAL_OFFICIAL_DSE_EVIDENCE"
+                    parser_result = "PARSED_COMPANY_PROFILE"
+                    validation_status = "VALID"
+                    detected_codes = [profile.trading_code]
+                    usable = True
+                else:
+                    source_type = "UNRECOGNIZED_HTML_EVIDENCE"
+                    provenance_class = "LOCAL_UNCLASSIFIED_EVIDENCE"
+                    parser_result = "NO_SUPPORTED_EVIDENCE_CONTRACT"
+                    validation_status = "UNSUPPORTED"
+        entries.append(
+            {
+                "source_type": source_type,
+                "path": relative,
+                "sha256": source_hashes[path],
+                "byte_size": path.stat().st_size,
+                "detected_market_dates": [],
+                "detected_trading_codes": detected_codes,
+                "source_provenance_class": provenance_class,
+                "parser_result": parser_result,
+                "validation_status": validation_status,
+                "conflicts": [],
+                "first_system_observed_at": None,
+                "semantic_observed_at": None,
+                "usable_for_research": usable,
+            }
+        )
+    payload = {
+        "schema": "dse_watchtower_evidence_vault@0.3.0",
+        "policy": {
+            "network_used": False,
+            "filesystem_mtime_used_as_publication_time": False,
+            "historical_research_is_forward_evidence": False,
+            "raw_sources_rewritten": False,
+        },
+        "summary": {
+            "files_discovered": len(entries),
+            "research_usable_files": sum(bool(item["usable_for_research"]) for item in entries),
+            "valid_day_end_sources": sum(
+                item["source_type"] == "OFFICIAL_DSE_DAY_END"
+                and item["validation_status"] == "VALID"
+                for item in entries
+            ),
+            "invalid_day_end_sources": sum(
+                item["source_type"] == "OFFICIAL_DSE_DAY_END"
+                and item["validation_status"] == "INVALID"
+                for item in entries
+            ),
+            "conflicting_market_dates": [value.isoformat() for value in history.conflicting_dates],
+        },
+        "files": sorted(entries, key=lambda item: str(item["path"])),
+    }
+    return EvidenceVault(history=history, payload=payload, source_hashes=source_hashes)
 
 
 def _parse_aware_datetime(value: str, *, field: str) -> datetime:
@@ -440,6 +840,16 @@ def load_instrument_master(path: Path | None) -> dict[str, InstrumentMetadata]:
     return records
 
 
+def _optional_event_date(item: Mapping[str, Any], field: str, index: int) -> date | None:
+    value = str(item.get(field, "")).strip()
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise WatchtowerError(f"Manual event record {index} has invalid {field}") from exc
+
+
 def load_event_evidence(path: Path | None) -> tuple[EventEvidence, ...]:
     if path is None or not path.exists():
         return ()
@@ -466,21 +876,39 @@ def load_event_evidence(path: Path | None) -> tuple[EventEvidence, ...]:
         event_type = str(item["event_type"]).strip()
         if not summary or not source_reference or not event_type:
             raise WatchtowerError(f"Manual event record {index} lacks factual provenance")
+        source_sha256 = str(item.get("source_sha256", "")).strip().lower() or None
+        if source_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+            raise WatchtowerError(f"Manual event record {index} has invalid source_sha256")
+        event_time = _parse_aware_datetime(str(item["event_time"]), field="event_time")
+        publication_time = _parse_aware_datetime(
+            str(item["publication_time"]), field="publication_time"
+        )
+        observed_at = _parse_aware_datetime(str(item["observed_at"]), field="event observed_at")
+        available_at = max(publication_time, observed_at)
+        declared_available_at = str(item.get("available_at", "")).strip()
+        if (
+            declared_available_at
+            and _parse_aware_datetime(declared_available_at, field="available_at") != available_at
+        ):
+            raise WatchtowerError(
+                f"Manual event record {index} available_at must equal "
+                "max(publication_time, observed_at)"
+            )
         events.append(
             EventEvidence(
                 trading_code=code,
                 event_type=event_type,
-                event_time=_parse_aware_datetime(str(item["event_time"]), field="event_time"),
-                publication_time=_parse_aware_datetime(
-                    str(item["publication_time"]), field="publication_time"
-                ),
-                observed_at=_parse_aware_datetime(
-                    str(item["observed_at"]), field="event observed_at"
-                ),
+                event_time=event_time,
+                publication_time=publication_time,
+                observed_at=observed_at,
                 source_tier=tier,
                 source_reference=source_reference,
                 short_factual_summary=summary,
                 contradiction_flag=contradiction,
+                source_sha256=source_sha256,
+                effective_date=_optional_event_date(item, "effective_date", index),
+                ex_date=_optional_event_date(item, "ex_date", index),
+                record_date=_optional_event_date(item, "record_date", index),
             )
         )
     return tuple(
@@ -504,18 +932,52 @@ def median_and_mad(values: Sequence[Decimal]) -> tuple[Decimal, Decimal]:
     return median, mad
 
 
-def _available(value: FeatureScalar, unit: str) -> Feature:
-    return Feature(FeatureStatus.AVAILABLE, value=value, unit=unit)
+def _available(
+    value: FeatureScalar,
+    unit: str,
+    *,
+    readiness: FeatureReadiness = FeatureReadiness.READY,
+    reason: str | None = None,
+) -> Feature:
+    return Feature(
+        FeatureStatus.AVAILABLE,
+        value=value,
+        unit=unit,
+        reason=reason,
+        readiness=readiness,
+    )
 
 
 def _unavailable(reason: str) -> Feature:
-    return Feature(FeatureStatus.UNAVAILABLE, reason=reason)
+    return Feature(
+        FeatureStatus.UNAVAILABLE,
+        reason=reason,
+        readiness=FeatureReadiness.DATA_QUALITY_BLOCKED,
+    )
 
 
 def _insufficient(actual: int) -> Feature:
     return Feature(
         FeatureStatus.INSUFFICIENT_HISTORY,
         reason=f"requires_{MINIMUM_HISTORY}_valid_prior_sessions;found_{actual}",
+        readiness=FeatureReadiness.INSUFFICIENT_HISTORY,
+    )
+
+
+def _window_insufficient(required: int, actual: int) -> Feature:
+    return Feature(
+        FeatureStatus.INSUFFICIENT_HISTORY,
+        reason=f"requires_{required}_valid_prior_sessions;found_{actual}",
+        readiness=FeatureReadiness.INSUFFICIENT_HISTORY,
+    )
+
+
+def _price_comparison(value: FeatureScalar, unit: str) -> Feature:
+    return _available(
+        value,
+        unit,
+        readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
+        reason="no_local_corporate_action_comparability_evidence",
     )
 
 
@@ -539,6 +1001,27 @@ def robust_zscore(current: Decimal, history: Sequence[Decimal]) -> Feature:
     return _available(Decimal("0.6745") * (current - median) / mad, "robust_z")
 
 
+def trailing_realized_volatility(history: Sequence[Decimal]) -> Feature:
+    window = list(history[-TRAILING_WINDOW:])
+    if len(window) < MINIMUM_HISTORY:
+        return _insufficient(len(window))
+    mean = sum(window, Decimal(0)) / Decimal(len(window))
+    variance = sum(((value - mean) ** 2 for value in window), Decimal(0)) / Decimal(len(window))
+    return _available(variance.sqrt(), "percent")
+
+
+def volatility_expansion(current_return: Decimal, history: Sequence[Decimal]) -> Feature:
+    volatility = trailing_realized_volatility(history)
+    if volatility.status is not FeatureStatus.AVAILABLE:
+        return volatility
+    assert isinstance(volatility.value, Decimal)
+    if volatility.value == 0:
+        if current_return == 0:
+            return _available(Decimal(0), "multiple")
+        return _unavailable("trailing_realized_volatility_is_zero")
+    return _available(abs(current_return) / volatility.value, "multiple")
+
+
 def _percentage(numerator: Decimal, denominator: Decimal) -> Decimal:
     return numerator / denominator * Decimal(100)
 
@@ -546,21 +1029,47 @@ def _percentage(numerator: Decimal, denominator: Decimal) -> Decimal:
 def calculate_features(
     current: MarketObservation,
     prior: Sequence[MarketObservation],
+    *,
+    source_present_sessions: int | None = None,
+    total_market_sessions: int | None = None,
+    traded_sessions: int | None = None,
 ) -> dict[str, Feature]:
-    names = (
-        "daily_return_pct",
-        "opening_gap_pct",
-        "intraday_range_pct",
-        "volume_multiple",
-        "trade_count_multiple",
-        "traded_value_multiple",
-        "robust_return_z",
-        "robust_volume_z",
-        "volatility_expansion",
-        "recent_high_low_breakout",
+    market_names = FEATURE_NAMES[:14]
+    present_count = (
+        source_present_sessions if source_present_sessions is not None else len(prior) + 1
     )
+    session_count = total_market_sessions if total_market_sessions is not None else len(prior) + 1
+    traded_count = (
+        traded_sessions
+        if traded_sessions is not None
+        else sum(item.data_status is DataStatus.USABLE for item in [*prior, current])
+    )
+    frequency_features = {
+        "source_presence_frequency": (
+            _available(
+                Decimal(present_count) / Decimal(session_count) * Decimal(100),
+                "percent",
+            )
+            if session_count > 0
+            else _unavailable("no_usable_market_sessions")
+        ),
+        "traded_session_frequency": (
+            _available(
+                Decimal(traded_count) / Decimal(present_count) * Decimal(100),
+                "percent",
+            )
+            if present_count > 0
+            else _unavailable("instrument_never_source_present")
+        ),
+    }
     if current.data_status is not DataStatus.USABLE:
-        return {name: _unavailable(current.unavailable_reason or "current_row_unusable") for name in names}
+        return {
+            **{
+                name: _unavailable(current.unavailable_reason or "current_row_unusable")
+                for name in market_names
+            },
+            **frequency_features,
+        }
     daily_return = _percentage(current.close - current.ycp, current.ycp)
     opening_gap = _percentage(current.open - current.ycp, current.ycp)
     intraday_range = _percentage(current.high - current.low, current.ycp)
@@ -570,26 +1079,68 @@ def calculate_features(
     volume_history = [Decimal(item.volume) for item in eligible]
     trade_history = [Decimal(item.trade_count) for item in eligible]
     value_history = [item.traded_value_mn for item in eligible]
+    realized_volatility = trailing_realized_volatility(return_history)
+    high_20 = (
+        _price_comparison(
+            "YES" if current.close > max(item.high for item in eligible[-20:]) else "NO",
+            "observation",
+        )
+        if len(eligible) >= 20
+        else _window_insufficient(20, len(eligible))
+    )
+    low_20 = (
+        _price_comparison(
+            "YES" if current.close < min(item.low for item in eligible[-20:]) else "NO",
+            "observation",
+        )
+        if len(eligible) >= 20
+        else _window_insufficient(20, len(eligible))
+    )
+    high_60 = (
+        _price_comparison(
+            "YES" if current.close > max(item.high for item in eligible[-60:]) else "NO",
+            "observation",
+        )
+        if len(eligible) >= 60
+        else _window_insufficient(60, len(eligible))
+    )
+    low_60 = (
+        _price_comparison(
+            "YES" if current.close < min(item.low for item in eligible[-60:]) else "NO",
+            "observation",
+        )
+        if len(eligible) >= 60
+        else _window_insufficient(60, len(eligible))
+    )
     features = {
-        "daily_return_pct": _available(daily_return, "percent"),
-        "opening_gap_pct": _available(opening_gap, "percent"),
+        "daily_return_pct": _price_comparison(daily_return, "percent"),
+        "opening_gap_pct": _price_comparison(opening_gap, "percent"),
         "intraday_range_pct": _available(intraday_range, "percent"),
         "volume_multiple": safe_multiple(Decimal(current.volume), volume_history),
         "trade_count_multiple": safe_multiple(Decimal(current.trade_count), trade_history),
         "traded_value_multiple": safe_multiple(current.traded_value_mn, value_history),
         "robust_return_z": robust_zscore(daily_return, return_history),
         "robust_volume_z": robust_zscore(Decimal(current.volume), volume_history),
-        "volatility_expansion": safe_multiple(
-            abs(daily_return), [abs(value) for value in return_history]
-        ),
+        "trailing_realized_volatility_pct": realized_volatility,
+        "volatility_expansion": volatility_expansion(daily_return, return_history),
+        "high_20_observation": high_20,
+        "low_20_observation": low_20,
+        "high_60_observation": high_60,
+        "low_60_observation": low_60,
+        **frequency_features,
     }
-    if len(eligible) < MINIMUM_HISTORY:
-        features["recent_high_low_breakout"] = _insufficient(len(eligible))
-    else:
-        prior_high = max(item.high for item in eligible)
-        prior_low = min(item.low for item in eligible)
-        breakout = "HIGH" if current.close > prior_high else "LOW" if current.close < prior_low else "NONE"
-        features["recent_high_low_breakout"] = _available(breakout, "observation")
+    for name in (
+        "robust_return_z",
+        "trailing_realized_volatility_pct",
+        "volatility_expansion",
+    ):
+        feature = features[name]
+        if feature.status is FeatureStatus.AVAILABLE:
+            features[name] = replace(
+                feature,
+                readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
+                reason="no_local_corporate_action_comparability_evidence",
+            )
     return features
 
 
@@ -600,7 +1151,9 @@ def _severity(value: Decimal, thresholds: Sequence[tuple[Decimal, int]]) -> int:
 def attention_score(features: Mapping[str, Feature]) -> tuple[int, dict[str, int]]:
     components: dict[str, int] = {}
 
-    def numeric(name: str, thresholds: Sequence[tuple[Decimal, int]], *, absolute: bool = False) -> None:
+    def numeric(
+        name: str, thresholds: Sequence[tuple[Decimal, int]], *, absolute: bool = False
+    ) -> None:
         feature = features[name]
         if feature.status is FeatureStatus.AVAILABLE and isinstance(feature.value, Decimal):
             value = abs(feature.value) if absolute else feature.value
@@ -633,10 +1186,15 @@ def attention_score(features: Mapping[str, Feature]) -> tuple[int, dict[str, int
         "volatility_expansion",
         ((Decimal("2"), 1), (Decimal("3"), 2), (Decimal("5"), 3)),
     )
-    breakout = features["recent_high_low_breakout"]
-    components["recent_high_low_breakout"] = (
+    high_20 = features["high_20_observation"]
+    low_20 = features["low_20_observation"]
+    components["20_session_high_or_low"] = (
         1
-        if breakout.status is FeatureStatus.AVAILABLE and breakout.value in {"HIGH", "LOW"}
+        if (
+            high_20.status is FeatureStatus.AVAILABLE
+            and low_20.status is FeatureStatus.AVAILABLE
+            and (high_20.value == "YES" or low_20.value == "YES")
+        )
         else 0
     )
     return sum(components.values()), components
@@ -661,20 +1219,25 @@ def _event_context(
     events: Sequence[EventEvidence],
     as_of: datetime,
 ) -> dict[str, Any]:
-    matched = [event for event in events if event.trading_code == code and event.available_at <= as_of]
+    matched = [
+        event for event in events if event.trading_code == code and event.available_at <= as_of
+    ]
     tiers = {event.source_tier for event in matched}
-    if tiers & {"A", "B"}:
+    contradictory = any(event.contradiction_flag for event in matched)
+    if contradictory:
+        status = "CONTRADICTORY_EVIDENCE"
+    elif tiers & {"A", "B"}:
         status = "OFFICIAL_EVENT_PRESENT"
     elif tiers & {"C", "D"}:
-        status = "CORROBORATING_EVENT_PRESENT"
+        status = "NEWS_CONTEXT_PRESENT"
     elif "E" in tiers:
-        status = "RUMOUR_ONLY_INVESTIGATE"
+        status = "RUMOUR_ONLY"
     else:
-        status = "NO_EXPLANATION_FOUND"
+        status = "NO_EVENT_EVIDENCE"
     return {
         "status": status,
         "causality_inferred": False,
-        "contradictory_evidence_present": any(event.contradiction_flag for event in matched),
+        "contradictory_evidence_present": contradictory,
         "records": [
             {
                 "event_type": event.event_type,
@@ -684,6 +1247,12 @@ def _event_context(
                 "available_at": event.available_at.isoformat(),
                 "source_tier": event.source_tier,
                 "source_reference": event.source_reference,
+                "source_sha256": event.source_sha256,
+                "effective_date": (
+                    event.effective_date.isoformat() if event.effective_date else None
+                ),
+                "ex_date": event.ex_date.isoformat() if event.ex_date else None,
+                "record_date": event.record_date.isoformat() if event.record_date else None,
                 "short_factual_summary": event.short_factual_summary,
                 "contradiction_flag": event.contradiction_flag,
             }
@@ -694,7 +1263,11 @@ def _event_context(
 
 def _feature_value(features: Mapping[str, Feature], name: str) -> Decimal | None:
     feature = features[name]
-    return feature.value if feature.status is FeatureStatus.AVAILABLE and isinstance(feature.value, Decimal) else None
+    return (
+        feature.value
+        if feature.status is FeatureStatus.AVAILABLE and isinstance(feature.value, Decimal)
+        else None
+    )
 
 
 def _classify(
@@ -712,7 +1285,19 @@ def _classify(
         return "DATA_ISSUE", False, ["verified_equity_listing_status_not_active"]
     if current.data_status is not DataStatus.USABLE:
         return "DATA_ISSUE", False, [current.unavailable_reason or "current_row_unusable"]
-    if any(feature.status is FeatureStatus.INSUFFICIENT_HISTORY for feature in features.values()):
+    classification_features = (
+        "volume_multiple",
+        "trade_count_multiple",
+        "traded_value_multiple",
+        "robust_return_z",
+        "robust_volume_z",
+        "trailing_realized_volatility_pct",
+        "volatility_expansion",
+    )
+    if any(
+        features[name].status is FeatureStatus.INSUFFICIENT_HISTORY
+        for name in classification_features
+    ):
         return "INSUFFICIENT_HISTORY", False, ["trailing_feature_history_below_minimum"]
     label = "HIGH_ATTENTION" if score >= 8 else "WATCH" if score >= 4 else "NORMAL"
     reasons.extend(
@@ -740,6 +1325,8 @@ def _instrument_payload(metadata: InstrumentMetadata) -> dict[str, str]:
 def _observation_payload(observation: MarketObservation) -> dict[str, Any]:
     return {
         "market_date": observation.market_date.isoformat(),
+        "source_present": True,
+        "usable": observation.data_status is DataStatus.USABLE,
         "open": _decimal_text(observation.open),
         "high": _decimal_text(observation.high),
         "low": _decimal_text(observation.low),
@@ -751,43 +1338,319 @@ def _observation_payload(observation: MarketObservation) -> dict[str, Any]:
         "traded_value_mn": _decimal_text(observation.traded_value_mn),
         "data_status": observation.data_status.value,
         "unavailable_reason": observation.unavailable_reason,
+        "quality_reason": observation.unavailable_reason,
     }
 
 
 def _sector_breadth(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    grouped: defaultdict[str, list[Decimal]] = defaultdict(list)
+    grouped: defaultdict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         instrument = record["instrument"]
         if instrument["verification_status"] != VerificationStatus.VERIFIED_EQUITY.value:
             continue
         sector = str(instrument["sector"])
-        value = record["features"]["daily_return_pct"]["value"]
-        if sector and value is not None:
-            grouped[sector].append(Decimal(str(value)))
+        if sector:
+            grouped[sector].append(record)
     results: list[dict[str, Any]] = []
-    for sector, returns in sorted(grouped.items()):
-        if len(returns) < 3:
-            continue
+    for sector, sector_records in sorted(grouped.items()):
+        returns = [
+            value
+            for record in sector_records
+            if (value := _feature_value_from_payload(record, "daily_return_pct")) is not None
+        ]
         advancing = sum(value > 0 for value in returns)
-        breadth = Decimal(advancing) / Decimal(len(returns))
-        median_return = decimal_median(returns)
+        declining = sum(value < 0 for value in returns)
+        unchanged = sum(value == 0 for value in returns)
+        breadth = Decimal(advancing) / Decimal(len(returns)) if returns else None
+        median_return = decimal_median(returns) if returns else None
         direction = (
             "BROAD_STRENGTH"
-            if breadth >= Decimal("0.75") and median_return > 0
+            if breadth is not None
+            and median_return is not None
+            and breadth >= Decimal("0.75")
+            and median_return > 0
             else "BROAD_WEAKNESS"
-            if breadth <= Decimal("0.25") and median_return < 0
+            if breadth is not None
+            and median_return is not None
+            and breadth <= Decimal("0.25")
+            and median_return < 0
             else "MIXED"
+            if returns
+            else "UNAVAILABLE"
         )
         results.append(
             {
                 "sector": sector,
-                "verified_observations": len(returns),
-                "advancing_share": _decimal_text(breadth),
-                "median_return_pct": _decimal_text(median_return),
+                "observed_count": len(sector_records),
+                "usable_return_count": len(returns),
+                "advancing": advancing,
+                "declining": declining,
+                "unchanged": unchanged,
+                "advancing_share": _decimal_text(breadth) if breadth is not None else None,
+                "median_return_pct": (
+                    _decimal_text(median_return) if median_return is not None else None
+                ),
+                "anomaly_count": sum(
+                    record["raw_attention_label"] in {"WATCH", "HIGH_ATTENTION"}
+                    for record in sector_records
+                ),
                 "breadth_label": direction,
             }
         )
     return results
+
+
+def _universe_history(
+    sessions: Sequence[DayEndSession],
+) -> tuple[dict[str, Any], dict[str, dict[str, int]]]:
+    ordered = sorted(sessions, key=lambda item: item.market_date)
+    membership_by_date = {
+        session.market_date: {item.trading_code for item in session.observations}
+        for session in ordered
+    }
+    all_codes = sorted(set().union(*membership_by_date.values()))
+    records: list[dict[str, Any]] = []
+    counts: dict[str, dict[str, int]] = {}
+    for code in all_codes:
+        present_dates = [
+            session.market_date
+            for session in ordered
+            if code in membership_by_date[session.market_date]
+        ]
+        first_index = next(
+            index
+            for index, session in enumerate(ordered)
+            if code in membership_by_date[session.market_date]
+        )
+        latest_index = max(
+            index
+            for index, session in enumerate(ordered)
+            if code in membership_by_date[session.market_date]
+        )
+        temporary_absences = [
+            ordered[index].market_date.isoformat()
+            for index in range(first_index, latest_index + 1)
+            if code not in membership_by_date[ordered[index].market_date]
+        ]
+        returned_dates = [
+            ordered[index].market_date.isoformat()
+            for index in range(first_index + 1, len(ordered))
+            if code in membership_by_date[ordered[index].market_date]
+            and code not in membership_by_date[ordered[index - 1].market_date]
+        ]
+        observations = [
+            item
+            for session in ordered
+            for item in session.observations
+            if item.trading_code == code
+        ]
+        traded_count = sum(item.data_status is DataStatus.USABLE for item in observations)
+        counts[code] = {
+            "source_present_sessions": len(present_dates),
+            "traded_sessions": traded_count,
+        }
+        records.append(
+            {
+                "trading_code": code,
+                "first_observed": present_dates[0].isoformat(),
+                "latest_observed": present_dates[-1].isoformat(),
+                "source_present_sessions": len(present_dates),
+                "temporary_absence_count": len(temporary_absences),
+                "temporary_absence_dates": temporary_absences,
+                "returned_to_source_count": len(returned_dates),
+                "returned_to_source_dates": returned_dates,
+            }
+        )
+    latest_codes = membership_by_date[ordered[-1].market_date]
+    previous_codes = membership_by_date[ordered[-2].market_date] if len(ordered) > 1 else set()
+    previously_seen = (
+        set().union(*(membership_by_date[session.market_date] for session in ordered[:-1]))
+        if len(ordered) > 1
+        else set()
+    )
+    first_observed = sorted(latest_codes - previously_seen)
+    returned = sorted((latest_codes - previous_codes) & previously_seen)
+    not_source_present = sorted(previous_codes - latest_codes)
+    return (
+        {
+            "membership_labels_are_neutral": True,
+            "latest_changes": {
+                "FIRST_OBSERVED": first_observed,
+                "NOT_SOURCE_PRESENT": not_source_present,
+                "RETURNED_TO_SOURCE": returned,
+            },
+            "records": records,
+        },
+        counts,
+    )
+
+
+def _history_coverage(
+    sessions: Sequence[DayEndSession],
+    vault: EvidenceVault | None,
+) -> dict[str, Any]:
+    usable_dates = sorted(session.market_date for session in sessions)
+    inspections = vault.history.inspections if vault is not None else ()
+    source_dates = sorted(
+        {value for inspection in inspections for value in inspection.detected_market_dates}
+        or set(usable_dates)
+    )
+    usable_set = set(usable_dates)
+    longest = 0
+    current = 0
+    for market_date in source_dates:
+        if market_date in usable_set:
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 0
+    valid_counts = Counter(
+        observation.trading_code
+        for session in sessions
+        for observation in session.observations
+        if observation.data_status is DataStatus.USABLE
+    )
+    invalid_sources = [
+        {
+            "path": inspection.source_path.name,
+            "detected_market_dates": [
+                value.isoformat() for value in inspection.detected_market_dates
+            ],
+            "validation_status": inspection.validation_status,
+            "conflicts": list(inspection.conflicts),
+        }
+        for inspection in inspections
+        if inspection.validation_status in {"INVALID", "CONFLICT"}
+    ]
+    return {
+        "local_source_dates_found": [value.isoformat() for value in source_dates],
+        "usable_market_dates": [value.isoformat() for value in usable_dates],
+        "conflicting_dates": (
+            [value.isoformat() for value in vault.history.conflicting_dates]
+            if vault is not None
+            else []
+        ),
+        "oldest_usable_date": usable_dates[0].isoformat() if usable_dates else None,
+        "newest_usable_date": usable_dates[-1].isoformat() if usable_dates else None,
+        "longest_chronological_stretch": longest,
+        "longest_stretch_definition": (
+            "consecutive_discovered_source dates with usable single-date sessions; "
+            "no exchange-calendar completeness inferred"
+        ),
+        "total_observations": sum(len(session.observations) for session in sessions),
+        "symbols_with_at_least_20_valid_sessions": sum(
+            count >= 20 for count in valid_counts.values()
+        ),
+        "symbols_with_at_least_40_valid_sessions": sum(
+            count >= 40 for count in valid_counts.values()
+        ),
+        "symbols_with_at_least_60_valid_sessions": sum(
+            count >= 60 for count in valid_counts.values()
+        ),
+        "invalid_or_conflicting_sources": invalid_sources,
+    }
+
+
+def _investigation_queue(
+    records: Sequence[dict[str, Any]],
+    coverage: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    queue: list[dict[str, Any]] = []
+
+    def add(
+        queue_type: str,
+        record: Mapping[str, Any] | None,
+        reason: str,
+        available: Sequence[str],
+        missing: Sequence[str],
+    ) -> None:
+        instrument = record["instrument"] if record is not None else {}
+        verification = record["verification_evidence"] if record is not None else {}
+        references = [
+            value
+            for value in (
+                instrument.get("source_reference"),
+                verification.get("official_profile_reference"),
+            )
+            if value
+        ]
+        queue.append(
+            {
+                "queue_type": queue_type,
+                "trading_code": record["trading_code"] if record is not None else None,
+                "company_name": instrument.get("company_name") or None,
+                "reason": reason,
+                "evidence_available": list(available),
+                "evidence_missing": list(missing),
+                "local_source_references": sorted(set(references)),
+                "trade_queue": False,
+            }
+        )
+
+    for record in records:
+        score = int(record["attention_score"]["total"])
+        verified = (
+            record["instrument"]["verification_status"] == VerificationStatus.VERIFIED_EQUITY.value
+        )
+        if verified and record["report_label"] == "HIGH_ATTENTION":
+            add(
+                "HIGH_ATTENTION_VERIFIED",
+                record,
+                "verified equity crossed the predeclared raw anomaly threshold",
+                ["verified identity", "latest Day End observation", "visible score components"],
+                ["human interpretation"],
+            )
+        if not verified and score >= 8:
+            add(
+                "HIGH_RAW_ANOMALY_METADATA_BLOCKED",
+                record,
+                "raw anomaly is high but ordinary-equity identity is not verified",
+                ["latest Day End observation", "visible score components"],
+                record["verification_evidence"]["missing_fields"] or ["verified identity"],
+            )
+        elif not verified and score >= 4:
+            add(
+                "IDENTITY_VERIFICATION_REQUIRED",
+                record,
+                "raw anomaly is watch-level and metadata blocks verified classification",
+                ["latest Day End observation", "saved listing identity when available"],
+                record["verification_evidence"]["missing_fields"] or ["verified identity"],
+            )
+        if score >= 4 and record["event_evidence"]["status"] == "NO_EVENT_EVIDENCE":
+            add(
+                "EVENT_CONTEXT_REQUIRED",
+                record,
+                "observable anomaly has no time-valid local event context",
+                ["statistical anomaly"],
+                ["manually preserved event evidence, if any exists"],
+            )
+        if score >= 4 and any(
+            feature["readiness"] == FeatureReadiness.COMPARABILITY_UNKNOWN.value
+            for feature in record["features"].values()
+        ):
+            add(
+                "CORPORATE_ACTION_CHECK_REQUIRED",
+                record,
+                "raw-price comparison lacks local corporate-action comparability evidence",
+                ["raw unadjusted Day End observations"],
+                ["official corporate-action evidence or explicit no-action evidence"],
+            )
+    for source in coverage["invalid_or_conflicting_sources"]:
+        add(
+            "SOURCE_CONFLICT_REVIEW",
+            None,
+            "; ".join(source["conflicts"]) or source["validation_status"],
+            [str(source["path"])],
+            ["one unambiguous official single-market-date Day End source"],
+        )
+    return sorted(
+        queue,
+        key=lambda item: (
+            str(item["queue_type"]),
+            str(item["trading_code"] or ""),
+            str(item["reason"]),
+        ),
+    )
 
 
 def build_watchtower_report(
@@ -797,6 +1660,7 @@ def build_watchtower_report(
     *,
     protected_database_sha256: str | None = None,
     instrument_provenance: Mapping[str, Any] | None = None,
+    evidence_vault: EvidenceVault | None = None,
 ) -> dict[str, Any]:
     if not sessions:
         raise WatchtowerError("Watchtower requires at least one Day End session")
@@ -807,16 +1671,30 @@ def build_watchtower_report(
     for session in ordered_sessions:
         for observation in session.observations:
             by_symbol[observation.trading_code].append(observation)
+    universe_history, universe_counts = _universe_history(ordered_sessions)
     provenance = instrument_provenance or {}
     provenance_records = provenance.get("records", {})
     if not isinstance(provenance_records, dict):
         raise WatchtowerError("Instrument provenance records must be an object")
     records: list[dict[str, Any]] = []
     for current in latest.observations:
-        history = [item for item in by_symbol[current.trading_code] if item.market_date < latest.market_date]
-        features = calculate_features(current, history)
+        history = [
+            item
+            for item in by_symbol[current.trading_code]
+            if item.market_date < latest.market_date
+        ]
+        membership = universe_counts[current.trading_code]
+        features = calculate_features(
+            current,
+            history,
+            source_present_sessions=membership["source_present_sessions"],
+            total_market_sessions=len(ordered_sessions),
+            traded_sessions=membership["traded_sessions"],
+        )
         score, components = attention_score(features)
-        metadata = instrument_master.get(current.trading_code, _default_instrument(current.trading_code))
+        metadata = instrument_master.get(
+            current.trading_code, _default_instrument(current.trading_code)
+        )
         raw_provenance = provenance_records.get(current.trading_code, {})
         evidence = raw_provenance if isinstance(raw_provenance, dict) else {}
         missing_fields = evidence.get("missing_fields", [])
@@ -849,6 +1727,9 @@ def build_watchtower_report(
                     "components": components,
                     "meaning": "observable_anomaly_attention_only",
                 },
+                "raw_attention_label": (
+                    "HIGH_ATTENTION" if score >= 8 else "WATCH" if score >= 4 else "NORMAL"
+                ),
                 "report_label": label,
                 "watchlist_candidate_eligible": candidate_eligible,
                 "verification_evidence": {
@@ -859,6 +1740,16 @@ def build_watchtower_report(
                 },
                 "why_flagged": [*reasons, *scored_reasons],
                 "event_evidence": _event_context(current.trading_code, events, as_of),
+                "universe_membership": {
+                    "source_present_sessions": membership["source_present_sessions"],
+                    "total_usable_market_sessions": len(ordered_sessions),
+                    "traded_sessions": membership["traded_sessions"],
+                },
+                "corporate_action_comparability": {
+                    "status": FeatureReadiness.COMPARABILITY_UNKNOWN.value,
+                    "raw_prices_adjusted": False,
+                    "reason": "no_complete_local_corporate_action_boundary_contract",
+                },
             }
         )
     records.sort(key=lambda item: str(item["trading_code"]))
@@ -879,8 +1770,7 @@ def build_watchtower_report(
     verified_records = [
         record
         for record in records
-        if record["instrument"]["verification_status"]
-        == VerificationStatus.VERIFIED_EQUITY.value
+        if record["instrument"]["verification_status"] == VerificationStatus.VERIFIED_EQUITY.value
     ]
     verified_returns = [
         value
@@ -896,12 +1786,19 @@ def build_watchtower_report(
     verification_conflicts = int(provenance_summary.get("record_conflicts", 0)) + int(
         provenance_summary.get("source_summary_conflicts", 0)
     )
-    verified_watchlist = sorted(
+    verified_high = sorted(
         (
             record
             for record in records
-            if record["watchlist_candidate_eligible"]
-            and record["report_label"] in {"WATCH", "HIGH_ATTENTION"}
+            if record["watchlist_candidate_eligible"] and record["report_label"] == "HIGH_ATTENTION"
+        ),
+        key=lambda item: (-int(item["attention_score"]["total"]), str(item["trading_code"])),
+    )
+    verified_watch = sorted(
+        (
+            record
+            for record in records
+            if record["watchlist_candidate_eligible"] and record["report_label"] == "WATCH"
         ),
         key=lambda item: (-int(item["attention_score"]["total"]), str(item["trading_code"])),
     )
@@ -911,7 +1808,7 @@ def build_watchtower_report(
             for record in records
             if record["instrument"]["verification_status"]
             == VerificationStatus.UNVERIFIED_INSTRUMENT.value
-            and int(record["attention_score"]["total"]) > 0
+            and int(record["attention_score"]["total"]) >= 4
         ),
         key=lambda item: (-int(item["attention_score"]["total"]), str(item["trading_code"])),
     )
@@ -960,13 +1857,61 @@ def build_watchtower_report(
             "network_fetch_performed": False,
         }
         for record in unverified_raw[:20]
+        if int(record["attention_score"]["total"]) >= 4
     ]
     feature_status_counts: dict[str, dict[str, int]] = {}
+    feature_readiness_counts: dict[str, dict[str, int]] = {}
     for feature_name in records[0]["features"] if records else ():
         counts = Counter(record["features"][feature_name]["status"] for record in records)
         feature_status_counts[feature_name] = {
             status.value: counts[status.value] for status in FeatureStatus
         }
+        readiness = Counter(record["features"][feature_name]["readiness"] for record in records)
+        feature_readiness_counts[feature_name] = {
+            value.value: readiness[value.value] for value in FeatureReadiness
+        }
+    coverage = _history_coverage(ordered_sessions, evidence_vault)
+    queue = _investigation_queue(records, coverage)
+    absolute_returns = [abs(value) for value in returns]
+    raw_counts = Counter(record["raw_attention_label"] for record in records)
+    report_label_counts = Counter(record["report_label"] for record in records)
+    market_overview = {
+        "instruments_observed": len(records),
+        "securities_observed": len(records),
+        "verified_equities_observed": classification_counts[
+            VerificationStatus.VERIFIED_EQUITY.value
+        ],
+        "unverified_instruments_observed": classification_counts[
+            VerificationStatus.UNVERIFIED_INSTRUMENT.value
+        ],
+        "non_equities_observed": classification_counts[VerificationStatus.NON_EQUITY.value],
+        "verification_conflicts": verification_conflicts,
+        "usable": data_counts[DataStatus.USABLE.value],
+        "traded_usable": data_counts[DataStatus.USABLE.value],
+        "zero_or_no_trade": data_counts[DataStatus.ZERO_ACTIVITY.value],
+        "zero_activity": data_counts[DataStatus.ZERO_ACTIVITY.value],
+        "traded_verified_equities": verified_data_counts[DataStatus.USABLE.value],
+        "zero_activity_verified_equities": verified_data_counts[DataStatus.ZERO_ACTIVITY.value],
+        "advancing": sum(value > 0 for value in returns),
+        "declining": sum(value < 0 for value in returns),
+        "unchanged": sum(value == 0 for value in returns),
+        "median_daily_return_pct": _decimal_text(decimal_median(returns)) if returns else None,
+        "median_return_pct": _decimal_text(decimal_median(returns)) if returns else None,
+        "median_absolute_return_pct": (
+            _decimal_text(decimal_median(absolute_returns)) if absolute_returns else None
+        ),
+        "median_volume_anomaly": (
+            _decimal_text(decimal_median(volume_anomalies)) if volume_anomalies else None
+        ),
+        "high_attention_count": raw_counts["HIGH_ATTENTION"],
+        "watch_count": raw_counts["WATCH"],
+        "data_issue_count": report_label_counts["DATA_ISSUE"],
+        "data_issue_rows": data_counts[DataStatus.DATA_ISSUE.value],
+        "verified_equity_advancing": sum(value > 0 for value in verified_returns),
+        "verified_equity_declining": sum(value < 0 for value in verified_returns),
+        "verified_equity_unchanged": sum(value == 0 for value in verified_returns),
+        "sector_breadth": _sector_breadth(records),
+    }
     report = {
         "schema": WATCHTOWER_SCHEMA,
         "title": f"DSE WATCHTOWER — {latest.market_date.isoformat()}",
@@ -975,7 +1920,7 @@ def build_watchtower_report(
         "purpose": "Which DSE securities deserve human investigation today, and why?",
         "recommendations_generated": False,
         "source": {
-            "latest_day_end_file": str(latest.source_path),
+            "latest_day_end_file": latest.source_path.name,
             "latest_day_end_sha256": latest.source_sha256,
             "sessions_loaded": len(ordered_sessions),
             "first_session": ordered_sessions[0].market_date.isoformat(),
@@ -983,47 +1928,28 @@ def build_watchtower_report(
             "all_day_end_sources": [
                 {
                     "market_date": session.market_date.isoformat(),
-                    "path": str(session.source_path),
+                    "path": session.source_path.name,
                     "sha256": session.source_sha256,
                 }
                 for session in ordered_sessions
             ],
         },
-        "broad_market_summary": {
-            "securities_observed": len(records),
-            "verified_equities_observed": classification_counts[
-                VerificationStatus.VERIFIED_EQUITY.value
-            ],
-            "unverified_instruments_observed": classification_counts[
-                VerificationStatus.UNVERIFIED_INSTRUMENT.value
-            ],
-            "non_equities_observed": classification_counts[VerificationStatus.NON_EQUITY.value],
-            "verification_conflicts": verification_conflicts,
-            "traded_usable": data_counts[DataStatus.USABLE.value],
-            "zero_activity": data_counts[DataStatus.ZERO_ACTIVITY.value],
-            "traded_verified_equities": verified_data_counts[DataStatus.USABLE.value],
-            "zero_activity_verified_equities": verified_data_counts[
-                DataStatus.ZERO_ACTIVITY.value
-            ],
-            "data_issue_rows": data_counts[DataStatus.DATA_ISSUE.value],
-            "advancing": sum(value > 0 for value in returns),
-            "declining": sum(value < 0 for value in returns),
-            "unchanged": sum(value == 0 for value in returns),
-            "median_return_pct": _decimal_text(decimal_median(returns)) if returns else None,
-            "median_volume_anomaly": (
-                _decimal_text(decimal_median(volume_anomalies)) if volume_anomalies else None
-            ),
-            "verified_equity_advancing": sum(value > 0 for value in verified_returns),
-            "verified_equity_declining": sum(value < 0 for value in verified_returns),
-            "verified_equity_unchanged": sum(value == 0 for value in verified_returns),
-            "sector_breadth": _sector_breadth(records),
-        },
+        "market_overview": market_overview,
+        "broad_market_summary": market_overview,
+        "evidence_vault": evidence_vault.payload if evidence_vault is not None else None,
+        "history_coverage": coverage,
+        "universe_history": universe_history,
         "feature_policy": {
             "trailing_window": TRAILING_WINDOW,
             "minimum_valid_prior_sessions": MINIMUM_HISTORY,
             "baseline": "median_and_mad",
             "profit_optimized_thresholds": False,
             "status_counts": feature_status_counts,
+            "readiness_counts": feature_readiness_counts,
+            "realized_volatility_contract": "population standard deviation of up to 60 prior usable raw daily returns; minimum 40",
+            "mad_zero_contract": "zero when current equals median; otherwise FEATURE_UNAVAILABLE",
+            "current_session_in_baseline": False,
+            "raw_prices_adjusted": False,
         },
         "attention_score_policy": {
             "deterministic": True,
@@ -1034,12 +1960,30 @@ def build_watchtower_report(
             "unverified_instruments_can_be_watchlist_candidates": False,
         },
         "rankings": {
-            "verified_watchlist": [ranking_payload(record) for record in verified_watchlist],
-            "unverified_raw_anomalies": [
-                ranking_payload(record) for record in unverified_raw[:20]
+            "verified_high_attention": [ranking_payload(record) for record in verified_high],
+            "verified_watch": [ranking_payload(record) for record in verified_watch],
+            "verified_watchlist": [
+                ranking_payload(record) for record in [*verified_high, *verified_watch]
             ],
+            "unverified_raw_anomalies": [ranking_payload(record) for record in unverified_raw[:20]],
         },
         "profile_evidence_required": profile_requests,
+        "investigation_queue": queue,
+        "event_context": [
+            {
+                "trading_code": record["trading_code"],
+                **record["event_evidence"],
+            }
+            for record in records
+            if record["event_evidence"]["status"] != "NO_EVENT_EVIDENCE"
+        ],
+        "corporate_action_limitations": {
+            "default_status": FeatureReadiness.COMPARABILITY_UNKNOWN.value,
+            "raw_unadjusted_prices": True,
+            "adjustment_factors_created": False,
+            "gap_used_to_infer_action": False,
+            "statement": "Cross-session raw-price comparisons remain limited until time-valid official local corporate-action evidence establishes comparability.",
+        },
         "instrument_master_provenance": {
             "schema": provenance.get("schema"),
             "summary": provenance_summary,
@@ -1067,7 +2011,9 @@ def build_watchtower_report(
             "fills_created": 0,
             "transactions_created": 0,
             "network_used": False,
+            "broker_dependency_used": False,
             "recommendations_generated": False,
+            "buy_sell_output_generated": False,
         },
         "isolation_proof": {
             "protected_database_sha256_before": protected_database_sha256,
@@ -1106,7 +2052,10 @@ def render_watchtower_csv(report: Mapping[str, Any]) -> bytes:
         "instrument_type",
         "market_category",
         "listing_status",
+        "source_present",
+        "usable",
         "data_status",
+        "quality_reason",
         "open",
         "high",
         "low",
@@ -1116,20 +2065,17 @@ def render_watchtower_csv(report: Mapping[str, Any]) -> bytes:
         "volume",
         "trade_count",
         "traded_value_mn",
-        "daily_return_pct",
-        "opening_gap_pct",
-        "intraday_range_pct",
-        "volume_multiple",
-        "trade_count_multiple",
-        "traded_value_multiple",
-        "robust_return_z",
-        "robust_volume_z",
-        "volatility_expansion",
-        "recent_high_low_breakout",
+        *FEATURE_NAMES,
+        *(f"{name}_readiness" for name in FEATURE_NAMES),
         "attention_score",
         "attention_components",
+        "raw_attention_label",
         "report_label",
         "watchlist_candidate_eligible",
+        "source_present_sessions",
+        "total_usable_market_sessions",
+        "traded_sessions",
+        "corporate_action_comparability",
         "event_evidence_status",
         "causality_inferred",
         "contradictory_evidence_present",
@@ -1152,7 +2098,10 @@ def render_watchtower_csv(report: Mapping[str, Any]) -> bytes:
                 "instrument_type": instrument["instrument_type"],
                 "market_category": instrument["market_category"],
                 "listing_status": instrument["listing_status"],
+                "source_present": str(market["source_present"]).lower(),
+                "usable": str(market["usable"]).lower(),
                 "data_status": market["data_status"],
+                "quality_reason": market["quality_reason"],
                 "open": market["open"],
                 "high": market["high"],
                 "low": market["low"],
@@ -1162,15 +2111,23 @@ def render_watchtower_csv(report: Mapping[str, Any]) -> bytes:
                 "volume": market["volume"],
                 "trade_count": market["trade_count"],
                 "traded_value_mn": market["traded_value_mn"],
-                **{name: features[name]["value"] for name in features},
+                **{name: features[name]["value"] for name in FEATURE_NAMES},
+                **{f"{name}_readiness": features[name]["readiness"] for name in FEATURE_NAMES},
                 "attention_score": record["attention_score"]["total"],
                 "attention_components": json.dumps(
                     record["attention_score"]["components"], sort_keys=True, separators=(",", ":")
                 ),
+                "raw_attention_label": record["raw_attention_label"],
                 "report_label": record["report_label"],
-                "watchlist_candidate_eligible": str(
-                    record["watchlist_candidate_eligible"]
-                ).lower(),
+                "watchlist_candidate_eligible": str(record["watchlist_candidate_eligible"]).lower(),
+                "source_present_sessions": record["universe_membership"]["source_present_sessions"],
+                "total_usable_market_sessions": record["universe_membership"][
+                    "total_usable_market_sessions"
+                ],
+                "traded_sessions": record["universe_membership"]["traded_sessions"],
+                "corporate_action_comparability": record["corporate_action_comparability"][
+                    "status"
+                ],
                 "event_evidence_status": record["event_evidence"]["status"],
                 "causality_inferred": "false",
                 "contradictory_evidence_present": str(
@@ -1183,40 +2140,44 @@ def render_watchtower_csv(report: Mapping[str, Any]) -> bytes:
 
 
 def render_watchtower_markdown(report: Mapping[str, Any]) -> bytes:
-    summary = report["broad_market_summary"]
+    summary = report["market_overview"]
     records = report["records"]
     lines = [
         f"# {report['title']}",
         "",
-        "Investigation scanner only. The system may abstain completely.",
+        "Local, research-only human-investigation scanner. Raw prices are unadjusted.",
         "",
-        "## Broad market",
+        "## MARKET OVERVIEW",
         "",
-        f"- Securities observed: {summary['securities_observed']}",
+        f"- Instruments observed: {summary['instruments_observed']}",
+        f"- Usable / zero-no-trade: {summary['usable']} / {summary['zero_or_no_trade']}",
         f"- Verified equities: {summary['verified_equities_observed']}",
         f"- Unverified instruments: {summary['unverified_instruments_observed']}",
         f"- Non-equities: {summary['non_equities_observed']}",
-        f"- Verification conflicts: {summary['verification_conflicts']}",
-        f"- Traded/usable: {summary['traded_usable']}",
-        f"- Zero activity: {summary['zero_activity']}",
-        f"- Traded verified equities: {summary['traded_verified_equities']}",
-        f"- Zero-activity verified equities: {summary['zero_activity_verified_equities']}",
         f"- Advancing / declining / unchanged: {summary['advancing']} / {summary['declining']} / {summary['unchanged']}",
-        f"- Median return: {summary['median_return_pct'] if summary['median_return_pct'] is not None else 'unavailable'}%",
-        f"- Median volume anomaly: {summary['median_volume_anomaly'] if summary['median_volume_anomaly'] is not None else 'unavailable'}",
+        f"- Median daily / absolute return: {summary['median_daily_return_pct'] or 'unavailable'}% / {summary['median_absolute_return_pct'] or 'unavailable'}%",
+        f"- Raw HIGH_ATTENTION / WATCH / data issues: {summary['high_attention_count']} / {summary['watch_count']} / {summary['data_issue_count']}",
         "",
     ]
 
-    lines.extend(["## VERIFIED WATCHLIST", ""])
-    verified_watchlist = report["rankings"]["verified_watchlist"]
-    if verified_watchlist:
-        for index, item in enumerate(verified_watchlist, 1):
+    lines.extend(["## VERIFIED HIGH ATTENTION", ""])
+    verified_high = report["rankings"]["verified_high_attention"]
+    if verified_high:
+        for index, item in enumerate(verified_high, 1):
             lines.append(
-                f"{index}. **{item['trading_code']}** — {item['report_label']}; "
-                f"attention score {item['attention_score']}"
+                f"{index}. **{item['trading_code']}** — attention score {item['attention_score']}"
             )
     else:
-        lines.extend(["None — no verified equity qualified.", ""])
+        lines.append("None.")
+    lines.extend(["", "## VERIFIED WATCH", ""])
+    verified_watch = report["rankings"]["verified_watch"]
+    if verified_watch:
+        for index, item in enumerate(verified_watch, 1):
+            lines.append(
+                f"{index}. **{item['trading_code']}** — attention score {item['attention_score']}"
+            )
+    else:
+        lines.append("None.")
     lines.extend(["", "## UNVERIFIED RAW ANOMALIES", ""])
     raw_anomalies = report["rankings"]["unverified_raw_anomalies"]
     if raw_anomalies:
@@ -1227,70 +2188,51 @@ def render_watchtower_markdown(report: Mapping[str, Any]) -> bytes:
             )
     else:
         lines.append("None.")
-    lines.extend(["", "## PROFILE EVIDENCE REQUIRED", ""])
-    requests = report["profile_evidence_required"]
-    if requests:
-        for index, request in enumerate(requests, 1):
-            profile = request["official_profile_reference"] or "unavailable in saved listing"
-            lines.extend(
-                [
-                    f"{index}. **{request['trading_code']}** — PROFILE_EVIDENCE_REQUIRED",
-                    f"   - Saved official profile reference: {profile}",
-                    f"   - Missing fields: {', '.join(request['missing_fields'])}",
-                    "   - Network fetch performed: false",
-                ]
+    lines.extend(["", "## EVENT CONTEXT", ""])
+    if report["event_context"]:
+        for item in report["event_context"]:
+            lines.append(
+                f"- **{item['trading_code']}** — {item['status']}; causality inferred: false"
             )
     else:
-        lines.append("None.")
-    lines.append("")
-    lines.extend(["## INSUFFICIENT HISTORY", ""])
-    insufficient = _ranked(records, {"INSUFFICIENT_HISTORY"})
-    if insufficient:
-        lines.append(
-            f"{len(insufficient)} verified equities lack the required {MINIMUM_HISTORY} valid prior sessions."
-        )
-    else:
-        lines.append("No verified-equity candidate reached this state.")
+        lines.append("No time-valid local event records for the latest observed instruments.")
     lines.extend(["", "## DATA ISSUES", ""])
     issues = _ranked(records, {"DATA_ISSUE"})
     lines.append(f"{len(issues)} observations are blocked from watchlist candidacy.")
-    if issues:
-        lines.extend(
-            [
-                "",
-                "Highest raw anomaly observations among blocked records (not watchlist candidates):",
-                "",
-            ]
-        )
-        for index, record in enumerate(issues[:10], 1):
-            lines.append(
-                f"{index}. {record['trading_code']} — score {record['attention_score']['total']}; "
-                f"{'; '.join(record['why_flagged'])}; {record['event_evidence']['status']}"
-            )
-    lines.extend(["", "## Feature availability", ""])
-    for name, counts in report["feature_policy"]["status_counts"].items():
-        lines.append(
-            f"- {name}: available {counts['AVAILABLE']}; insufficient history "
-            f"{counts['INSUFFICIENT_HISTORY']}; unavailable {counts['UNAVAILABLE']}"
-        )
-    lines.extend(["", "## Verified-sector breadth", ""])
-    sectors = summary["sector_breadth"]
-    if sectors:
-        for sector in sectors:
-            lines.append(
-                f"- {sector['sector']}: {sector['breadth_label']}; advancing share "
-                f"{sector['advancing_share']}; median return {sector['median_return_pct']}%"
-            )
+    invalid_sources = report["history_coverage"]["invalid_or_conflicting_sources"]
+    lines.append(f"{len(invalid_sources)} local Day End sources are invalid or conflicting.")
+    lines.extend(["", "## INVESTIGATION QUEUE", ""])
+    if report["investigation_queue"]:
+        for index, item in enumerate(report["investigation_queue"], 1):
+            code = item["trading_code"] or "SOURCE"
+            lines.append(f"{index}. **{code}** — {item['queue_type']}: {item['reason']}")
     else:
-        lines.append("Unavailable — no sufficiently populated verified sector assignments.")
+        lines.append("Empty — no current item crossed an investigation rule.")
+    lines.extend(["", "## FEATURE COVERAGE", ""])
+    for name, counts in report["feature_policy"]["readiness_counts"].items():
+        lines.append(
+            f"- {name}: READY {counts['READY']}; INSUFFICIENT_HISTORY "
+            f"{counts['INSUFFICIENT_HISTORY']}; DATA_QUALITY_BLOCKED "
+            f"{counts['DATA_QUALITY_BLOCKED']}; COMPARABILITY_UNKNOWN "
+            f"{counts['COMPARABILITY_UNKNOWN']}"
+        )
+    coverage = report["history_coverage"]
     lines.extend(
         [
             "",
-            "## Operator evidence needed",
+            "## HISTORY DEPTH",
             "",
-            "- Save the official DSE company listing and industry listing pages locally.",
-            "- Save the relevant official company profile pages to verify type, category and status.",
-            "- Add manual event records with publication and observation timestamps when available.",
+            f"- Local source dates found: {', '.join(coverage['local_source_dates_found'])}",
+            f"- Usable market dates: {', '.join(coverage['usable_market_dates'])}",
+            f"- Conflicting dates: {', '.join(coverage['conflicting_dates']) or 'none'}",
+            f"- Oldest / newest usable: {coverage['oldest_usable_date']} / {coverage['newest_usable_date']}",
+            f"- Longest observed-source stretch: {coverage['longest_chronological_stretch']}",
+            f"- Total observations: {coverage['total_observations']}",
+            f"- Symbols with >=20 / >=40 / >=60 valid sessions: {coverage['symbols_with_at_least_20_valid_sessions']} / {coverage['symbols_with_at_least_40_valid_sessions']} / {coverage['symbols_with_at_least_60_valid_sessions']}",
+            "",
+            "## CORPORATE-ACTION LIMITATIONS",
+            "",
+            report["corporate_action_limitations"]["statement"],
             "",
             "**NO BUY/SELL RECOMMENDATIONS.**",
             "",
@@ -1319,14 +2261,25 @@ def run_watchtower(
     output_root: Path,
     protected_database_path: Path | None = None,
     instrument_provenance_path: Path | None = None,
+    market_evidence_directory: Path | None = None,
+    repository_root: Path | None = None,
 ) -> dict[str, Any]:
     database_hash_before = (
         _sha256_file(protected_database_path)
         if protected_database_path is not None and protected_database_path.is_file()
         else None
     )
-    sessions = load_day_end_sessions(day_end_directory)
-    source_hashes_before = {session.source_path: session.source_sha256 for session in sessions}
+    root = repository_root or day_end_directory.resolve().parent
+    vault = build_local_evidence_vault(
+        day_end_directory=day_end_directory,
+        market_evidence_directory=market_evidence_directory,
+        event_evidence_path=event_evidence_path,
+        repository_root=root,
+    )
+    sessions = vault.history.sessions
+    if not sessions:
+        raise WatchtowerError("No unambiguous local DSE Day End sessions are usable")
+    source_hashes_before = vault.source_hashes
     master = load_instrument_master(instrument_master_path)
     try:
         instrument_provenance = load_instrument_provenance(instrument_provenance_path)
@@ -1348,6 +2301,7 @@ def run_watchtower(
         events,
         protected_database_sha256=database_hash_before,
         instrument_provenance=instrument_provenance,
+        evidence_vault=vault,
     )
     database_hash_after_scan = (
         _sha256_file(protected_database_path)
@@ -1358,7 +2312,7 @@ def run_watchtower(
         raise WatchtowerError("Protected operational database changed during Watchtower scan")
     for path, expected_hash in source_hashes_before.items():
         if _sha256_file(path) != expected_hash:
-            raise WatchtowerError(f"Operator-owned Day End source changed during scan: {path}")
+            raise WatchtowerError(f"Operator-owned local evidence changed during scan: {path}")
     report["isolation_proof"]["protected_database_sha256_after_scan"] = database_hash_after_scan
     market_date = str(report["market_date"])
     output_directory = output_root / market_date

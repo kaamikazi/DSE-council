@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory containing immutable, manually saved official instrument pages",
     )
     parser.add_argument(
+        "--market-evidence-dir",
+        type=Path,
+        default=REPOSITORY_ROOT / "Market evidence",
+        help="Root containing immutable manually preserved local market evidence",
+    )
+    parser.add_argument(
         "--refresh-instrument-master",
         action="store_true",
         help="Rebuild the local master and provenance from saved local HTML before scanning",
@@ -49,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=REPOSITORY_ROOT / "reports/watchtower/v0.2.0",
+        default=REPOSITORY_ROOT / "reports/watchtower/v0.3.0",
     )
     parser.add_argument(
         "--protected-database",
@@ -69,6 +75,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             instrument_master_path=args.instrument_master,
             provenance_path=args.instrument_provenance,
             repository_root=REPOSITORY_ROOT,
+            market_evidence_directory=args.market_evidence_dir,
         )
     result = run_watchtower(
         day_end_directory=args.day_end_dir,
@@ -77,6 +84,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_root=args.output_dir,
         protected_database_path=args.protected_database,
         instrument_provenance_path=args.instrument_provenance,
+        market_evidence_directory=args.market_evidence_dir,
+        repository_root=REPOSITORY_ROOT,
     )
     if master_build is not None:
         result["instrument_master_build"] = master_build.payload()

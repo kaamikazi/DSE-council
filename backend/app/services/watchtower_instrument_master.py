@@ -23,7 +23,7 @@ MASTER_COLUMNS = (
     "source_reference",
     "verification_status",
 )
-PROVENANCE_SCHEMA = "dse_watchtower_instrument_master_provenance@0.2.0"
+PROVENANCE_SCHEMA = "dse_watchtower_instrument_master_provenance@0.3.0"
 SYMBOL_PATTERN = re.compile(r"^[A-Z0-9().&_-]{1,32}$")
 COUNT_PATTERN = re.compile(r"Total\s+Company\s+List:\s*(\d+)", re.IGNORECASE)
 
@@ -57,6 +57,18 @@ class ParsedCompanyListing:
 class ParsedIndustryListing:
     title: str
     records: tuple[IndustrySummaryRecord, ...]
+
+
+@dataclass(frozen=True)
+class ParsedCompanyProfile:
+    title: str
+    trading_code: str | None
+    company_name: str
+    sector: str
+    instrument_type: str
+    market_category: str
+    listing_status: str
+    conflicts: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -240,6 +252,47 @@ class _IndustryListingParser(HTMLParser):
             self.cell_parts.append(data)
 
 
+class _ProfileTableParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self.in_title = False
+        self.in_row = False
+        self.in_cell = False
+        self.cell_parts: list[str] = []
+        self.cells: list[str] = []
+        self.rows: list[list[str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag == "title":
+            self.in_title = True
+        elif tag == "tr":
+            self.in_row = True
+            self.cells = []
+        elif tag in {"td", "th"} and self.in_row:
+            self.in_cell = True
+            self.cell_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "title":
+            self.in_title = False
+        elif tag in {"td", "th"} and self.in_cell:
+            self.cells.append(_clean_text(self.cell_parts))
+            self.in_cell = False
+            self.cell_parts = []
+        elif tag == "tr" and self.in_row:
+            if self.cells:
+                self.rows.append(self.cells)
+            self.in_row = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_title:
+            self.title_parts.append(data)
+        if self.in_cell:
+            self.cell_parts.append(data)
+
+
 def parse_company_listing_html(text: str) -> ParsedCompanyListing:
     parser = _CompanyListingParser()
     parser.feed(text)
@@ -261,6 +314,51 @@ def parse_industry_listing_html(text: str) -> ParsedIndustryListing:
     )
 
 
+def parse_company_profile_html(text: str) -> ParsedCompanyProfile:
+    parser = _ProfileTableParser()
+    parser.feed(text)
+    supported_labels = {
+        "trading code": "trading_code",
+        "company name": "company_name",
+        "sector": "sector",
+        "instrument type": "instrument_type",
+        "market category": "market_category",
+        "listing status": "listing_status",
+    }
+    values: dict[str, list[str]] = {field: [] for field in supported_labels.values()}
+    for row in parser.rows:
+        if len(row) < 2:
+            continue
+        label = " ".join(row[0].rstrip(":").casefold().split())
+        field = supported_labels.get(label)
+        value = row[1].strip()
+        if field is not None and value:
+            values[field].append(value)
+    conflicts: list[str] = []
+    resolved: dict[str, str] = {}
+    for field, candidates in values.items():
+        unique = sorted(set(candidates))
+        if len(unique) > 1:
+            conflicts.append(f"PROFILE_FIELD_CONFLICT:{field}")
+            resolved[field] = ""
+        else:
+            resolved[field] = unique[0] if unique else ""
+    code = resolved["trading_code"].upper()
+    if code and not SYMBOL_PATTERN.fullmatch(code):
+        conflicts.append("PROFILE_TRADING_CODE_INVALID")
+        code = ""
+    return ParsedCompanyProfile(
+        title=_clean_text(parser.title_parts),
+        trading_code=code or None,
+        company_name=resolved["company_name"],
+        sector=resolved["sector"],
+        instrument_type=resolved["instrument_type"].upper(),
+        market_category=resolved["market_category"].upper(),
+        listing_status=resolved["listing_status"].upper(),
+        conflicts=tuple(sorted(conflicts)),
+    )
+
+
 def _portable_path(path: Path, repository_root: Path) -> str:
     try:
         return path.resolve().relative_to(repository_root.resolve()).as_posix()
@@ -272,7 +370,9 @@ def _discover_sources(
     evidence_directory: Path,
 ) -> tuple[Path, ParsedCompanyListing, Path, ParsedIndustryListing]:
     if not evidence_directory.is_dir():
-        raise InstrumentMasterError(f"Instrument evidence directory is missing: {evidence_directory}")
+        raise InstrumentMasterError(
+            f"Instrument evidence directory is missing: {evidence_directory}"
+        )
     company: list[tuple[Path, ParsedCompanyListing]] = []
     industry: list[tuple[Path, ParsedIndustryListing]] = []
     for path in sorted(evidence_directory.iterdir(), key=lambda item: item.name.casefold()):
@@ -317,11 +417,25 @@ def build_local_instrument_master(
     instrument_master_path: Path,
     provenance_path: Path,
     repository_root: Path,
+    market_evidence_directory: Path | None = None,
 ) -> InstrumentMasterBuild:
-    company_path, company_page, industry_path, industry_page = _discover_sources(
-        evidence_directory
-    )
-    source_paths = (company_path, industry_path)
+    company_path, company_page, industry_path, industry_page = _discover_sources(evidence_directory)
+    profile_pages: list[tuple[Path, ParsedCompanyProfile]] = []
+    if market_evidence_directory is not None and market_evidence_directory.is_dir():
+        for path in sorted(market_evidence_directory.rglob("*")):
+            if (
+                not path.is_file()
+                or path.is_symlink()
+                or path.suffix.lower() not in {".html", ".htm"}
+                or path in {company_path, industry_path}
+            ):
+                continue
+            profile = parse_company_profile_html(
+                path.read_text(encoding="utf-8-sig", errors="strict")
+            )
+            if profile.trading_code is not None:
+                profile_pages.append((path, profile))
+    source_paths = (company_path, industry_path, *(path for path, _profile in profile_pages))
     source_hashes_before = {
         _portable_path(path, repository_root): sha256_file(path) for path in source_paths
     }
@@ -329,21 +443,51 @@ def build_local_instrument_master(
     grouped: dict[str, list[CompanyListingRecord]] = {}
     for record in company_page.records:
         grouped.setdefault(record.trading_code, []).append(record)
+    profiles_by_code: dict[str, list[tuple[Path, ParsedCompanyProfile]]] = {}
+    for path, profile in profile_pages:
+        assert profile.trading_code is not None
+        profiles_by_code.setdefault(profile.trading_code, []).append((path, profile))
 
     conflicts: list[dict[str, Any]] = []
     rows: list[dict[str, str]] = []
     record_provenance: dict[str, dict[str, Any]] = {}
     company_source = _portable_path(company_path, repository_root)
-    for code in sorted(grouped):
+    for code in sorted(set(grouped) | set(profiles_by_code)):
         variants = sorted(
-            {(item.company_name, item.profile_reference) for item in grouped[code]}
+            {(item.company_name, item.profile_reference) for item in grouped.get(code, [])}
         )
-        is_conflict = len(variants) != 1
+        profile_candidates = profiles_by_code.get(code, [])
+        profile_variants = sorted(
+            {
+                (
+                    profile.company_name,
+                    profile.sector,
+                    profile.instrument_type,
+                    profile.market_category,
+                    profile.listing_status,
+                )
+                for _path, profile in profile_candidates
+            }
+        )
+        conflict_reasons: list[str] = []
+        if len(variants) > 1:
+            conflict_reasons.append("COMPANY_LISTING_RECORD_CONFLICT")
+        if len(profile_variants) > 1:
+            conflict_reasons.append("PROFILE_FIELD_SET_CONFLICT")
+        conflict_reasons.extend(
+            reason for _path, profile in profile_candidates for reason in profile.conflicts
+        )
+        listing_name = variants[0][0] if len(variants) == 1 else ""
+        profile_name = profile_variants[0][0] if len(profile_variants) == 1 else ""
+        if listing_name and profile_name and listing_name != profile_name:
+            conflict_reasons.append("COMPANY_NAME_SOURCE_CONFLICT")
+        is_conflict = bool(conflict_reasons)
         if is_conflict:
             conflicts.append(
                 {
                     "trading_code": code,
                     "status": "VERIFICATION_CONFLICT",
+                    "reasons": sorted(set(conflict_reasons)),
                     "variants": [
                         {"company_name": name, "profile_reference": profile}
                         for name, profile in variants
@@ -351,24 +495,47 @@ def build_local_instrument_master(
                 }
             )
             company_name = ""
-            profile_reference = ""
             resolution_status = "VERIFICATION_CONFLICT"
         else:
-            company_name, profile_reference = variants[0]
-            resolution_status = "PARTIAL_METADATA"
+            company_name = listing_name or profile_name
+            resolution_status = (
+                "PROFILE_METADATA_PRESENT" if profile_candidates else "PARTIAL_METADATA"
+            )
+        profile_reference = variants[0][1] if len(variants) == 1 else ""
+        if len(profile_variants) == 1:
+            _, sector, instrument_type, market_category, listing_status = profile_variants[0]
+        else:
+            sector = instrument_type = market_category = listing_status = ""
+        profile_source_ids = [
+            f"profile:{code}:{source_hashes_before[_portable_path(path, repository_root)][:12]}"
+            for path, _profile in profile_candidates
+        ]
+        source_reference = (
+            _portable_path(profile_candidates[0][0], repository_root)
+            if len(profile_candidates) == 1
+            else company_source
+        )
         rows.append(
             {
                 "trading_code": code,
                 "company_name": company_name,
-                "sector": "",
-                "instrument_type": "",
-                "market_category": "",
-                "listing_status": "",
+                "sector": sector,
+                "instrument_type": instrument_type,
+                "market_category": market_category,
+                "listing_status": listing_status,
                 "observed_at": "",
-                "source_reference": company_source,
+                "source_reference": source_reference,
                 "verification_status": "UNVERIFIED_INSTRUMENT",
             }
         )
+        populated = {
+            "company_name": company_name,
+            "sector": sector,
+            "instrument_type": instrument_type,
+            "market_category": market_category,
+            "listing_status": listing_status,
+            "observed_at": "",
+        }
         record_provenance[code] = {
             "resolution_status": resolution_status,
             "verification_status": "UNVERIFIED_INSTRUMENT",
@@ -376,32 +543,56 @@ def build_local_instrument_master(
             "observed_at": None,
             "company_name": company_name,
             "official_profile_reference": profile_reference,
-            "evidence_source_ids": ["company_listing"],
+            "evidence_source_ids": [
+                *(["company_listing"] if code in grouped else []),
+                *profile_source_ids,
+            ],
             "conflicts": (
                 [
                     {
                         "status": "VERIFICATION_CONFLICT",
-                        "variants": [
-                            {"company_name": name, "profile_reference": profile}
-                            for name, profile in variants
-                        ],
+                        "reasons": sorted(set(conflict_reasons)),
                     }
                 ]
                 if is_conflict
                 else []
             ),
             "field_provenance": {
-                "trading_code": "company_listing",
-                "company_name": "company_listing" if company_name else None,
+                "trading_code": (
+                    "company_listing"
+                    if code in grouped
+                    else profile_source_ids[0]
+                    if len(profile_source_ids) == 1
+                    else None
+                ),
+                "company_name": (
+                    "company_listing"
+                    if company_name and listing_name
+                    else profile_source_ids[0]
+                    if company_name and len(profile_source_ids) == 1
+                    else None
+                ),
                 "profile_reference": "company_listing" if profile_reference else None,
+                "sector": profile_source_ids[0]
+                if sector and len(profile_source_ids) == 1
+                else None,
+                "instrument_type": (
+                    profile_source_ids[0]
+                    if instrument_type and len(profile_source_ids) == 1
+                    else None
+                ),
+                "market_category": (
+                    profile_source_ids[0]
+                    if market_category and len(profile_source_ids) == 1
+                    else None
+                ),
+                "listing_status": (
+                    profile_source_ids[0]
+                    if listing_status and len(profile_source_ids) == 1
+                    else None
+                ),
             },
-            "missing_fields": [
-                "sector",
-                "instrument_type",
-                "market_category",
-                "listing_status",
-                "observed_at",
-            ],
+            "missing_fields": [field for field, value in populated.items() if not value],
         }
 
     industry_total = sum(record.quantity for record in industry_page.records)
@@ -459,6 +650,30 @@ def build_local_instrument_master(
             "fields_not_supported": ["trading_code_to_sector"],
         },
     ]
+    source_objects.extend(
+        {
+            "source_id": f"profile:{profile.trading_code}:{source_hashes_before[_portable_path(path, repository_root)][:12]}",
+            "source_type": "official_company_profile",
+            "path": _portable_path(path, repository_root),
+            "sha256": source_hashes_before[_portable_path(path, repository_root)],
+            "page_title": profile.title,
+            "trading_code": profile.trading_code,
+            "operator_observed_at": None,
+            "fields_supported": [
+                field
+                for field, value in {
+                    "company_name": profile.company_name,
+                    "sector": profile.sector,
+                    "instrument_type": profile.instrument_type,
+                    "market_category": profile.market_category,
+                    "listing_status": profile.listing_status,
+                }.items()
+                if value
+            ],
+            "conflicts": list(profile.conflicts),
+        }
+        for path, profile in profile_pages
+    )
     provenance: dict[str, Any] = {
         "schema": PROVENANCE_SCHEMA,
         "policy": {
@@ -479,6 +694,7 @@ def build_local_instrument_master(
         ],
         "summary": {
             "master_rows": len(rows),
+            "profile_pages_extracted": len(profile_pages),
             "company_records_extracted": len(company_page.records),
             "company_unique_codes": len(grouped),
             "industry_summary_rows_extracted": len(industry_page.records),

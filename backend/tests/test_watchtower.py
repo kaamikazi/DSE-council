@@ -9,23 +9,31 @@ from zoneinfo import ZoneInfo
 
 from app.services.watchtower import (
     DataStatus,
+    DayEndSession,
     EventEvidence,
     Feature,
+    FeatureReadiness,
     FeatureStatus,
     InstrumentMetadata,
+    MarketObservation,
     VerificationStatus,
     attention_score,
+    build_local_evidence_vault,
     build_watchtower_report,
+    calculate_features,
+    inspect_day_end_file,
     load_day_end_sessions,
+    load_local_day_end_history,
     median_and_mad,
     parse_day_end_file,
+    render_watchtower_csv,
+    render_watchtower_markdown,
+    robust_zscore,
     run_watchtower,
     safe_multiple,
 )
 
-HEADER = (
-    "DATE,TRADING CODE,LTP*,HIGH,LOW,OPENP*,CLOSEP*,YCP,TRADE,VALUE (mn),VOLUME\n"
-)
+HEADER = "DATE,TRADING CODE,LTP*,HIGH,LOW,OPENP*,CLOSEP*,YCP,TRADE,VALUE (mn),VOLUME\n"
 
 
 def _row(
@@ -108,18 +116,22 @@ def test_dse_html_parsing_reuses_forward_table_extractor_and_preserves_zero_acti
     tmp_path: Path,
 ) -> None:
     day = date(2026, 8, 13)
-    populated = HEADER + _row(day, "ABC") + _row(
-        day,
-        "ZERO",
-        close="0",
-        ycp="50",
-        open_price="0",
-        high="0",
-        low="0",
-        ltp="0",
-        trades=0,
-        value="0",
-        volume=0,
+    populated = (
+        HEADER
+        + _row(day, "ABC")
+        + _row(
+            day,
+            "ZERO",
+            close="0",
+            ycp="50",
+            open_price="0",
+            high="0",
+            low="0",
+            ltp="0",
+            trades=0,
+            value="0",
+            volume=0,
+        )
     )
     header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
     data_rows = "".join(
@@ -194,9 +206,8 @@ def test_attention_score_is_deterministic_and_explainable() -> None:
         "robust_return_z": Feature(FeatureStatus.AVAILABLE, Decimal("5"), "robust_z"),
         "robust_volume_z": unavailable,
         "volatility_expansion": unavailable,
-        "recent_high_low_breakout": Feature(
-            FeatureStatus.AVAILABLE, "HIGH", "observation"
-        ),
+        "high_20_observation": Feature(FeatureStatus.AVAILABLE, "YES", "observation"),
+        "low_20_observation": Feature(FeatureStatus.AVAILABLE, "NO", "observation"),
     }
 
     first = attention_score(features)
@@ -226,13 +237,11 @@ def test_event_evidence_never_proves_causality_or_changes_score_and_tier_e_canno
     )
     with_event = build_watchtower_report(sessions, {"ABC": _verified()}, (event,))
     base_record = next(item for item in base["records"] if item["trading_code"] == "ABC")
-    event_record = next(
-        item for item in with_event["records"] if item["trading_code"] == "ABC"
-    )
+    event_record = next(item for item in with_event["records"] if item["trading_code"] == "ABC")
 
     assert event_record["attention_score"] == base_record["attention_score"]
     assert event_record["report_label"] == base_record["report_label"] == "NORMAL"
-    assert event_record["event_evidence"]["status"] == "RUMOUR_ONLY_INVESTIGATE"
+    assert event_record["event_evidence"]["status"] == "RUMOUR_ONLY"
     assert event_record["event_evidence"]["causality_inferred"] is False
 
 
@@ -261,9 +270,7 @@ def test_run_is_deterministic_and_does_not_mutate_sources_or_database(tmp_path: 
         output_root=output,
         protected_database_path=database,
     )
-    first_bytes = {
-        name: Path(path).read_bytes() for name, path in first["artifacts"].items()
-    }
+    first_bytes = {name: Path(path).read_bytes() for name, path in first["artifacts"].items()}
     second = run_watchtower(
         day_end_directory=inputs,
         instrument_master_path=master,
@@ -285,3 +292,242 @@ def test_run_is_deterministic_and_does_not_mutate_sources_or_database(tmp_path: 
     assert payload["safety"]["fills_created"] == 0
     assert payload["safety"]["transactions_created"] == 0
     assert payload["safety"]["network_used"] is False
+
+
+def _observation(
+    day: date,
+    code: str = "ABC",
+    *,
+    return_pct: str = "0",
+    volume: int = 100,
+    trades: int = 10,
+    value: str = "1",
+    status: DataStatus = DataStatus.USABLE,
+) -> MarketObservation:
+    close = Decimal("100") + Decimal(return_pct)
+    return MarketObservation(
+        market_date=day,
+        trading_code=code,
+        open=close,
+        high=max(close, Decimal("100")) + Decimal("1"),
+        low=min(close, Decimal("100")) - Decimal("1"),
+        close=close,
+        ltp=close,
+        ycp=Decimal("100"),
+        volume=volume,
+        trade_count=trades,
+        traded_value_mn=Decimal(value),
+        data_status=status,
+        unavailable_reason=(
+            "source_reports_zero_activity" if status is DataStatus.ZERO_ACTIVITY else None
+        ),
+    )
+
+
+def test_evidence_vault_discovers_hashes_and_rejects_mixed_market_dates(
+    tmp_path: Path,
+) -> None:
+    day_end = tmp_path / "End of day"
+    day_end.mkdir()
+    first = date(2026, 8, 11)
+    valid = _write_csv(day_end, first, [_row(first, "ABC")])
+    mixed = day_end / "opaque.html"
+    rows = HEADER + _row(date(2026, 8, 18), "ABC") + _row(date(2026, 8, 19), "ABC")
+    header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
+    data_rows = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split(",")) + "</tr>"
+        for row in rows.strip().splitlines()[1:]
+    )
+    mixed.write_text(
+        f"<html><table><tr>{header_cells}</tr>{data_rows}</table></html>",
+        encoding="utf-8",
+    )
+    market = tmp_path / "Market evidence"
+    market.mkdir()
+    support = market / "operator-note.txt"
+    support.write_text("immutable local note", encoding="utf-8")
+    events = tmp_path / "events.json"
+    events.write_text("[]\n", encoding="utf-8")
+
+    vault = build_local_evidence_vault(
+        day_end_directory=day_end,
+        market_evidence_directory=market,
+        event_evidence_path=events,
+        repository_root=tmp_path,
+    )
+    mixed_inspection = inspect_day_end_file(mixed)
+
+    assert [session.market_date for session in vault.history.sessions] == [first]
+    assert mixed_inspection.parser_result == "REJECTED_MULTIPLE_MARKET_DATES"
+    assert mixed_inspection.detected_market_dates == (
+        date(2026, 8, 18),
+        date(2026, 8, 19),
+    )
+    by_path = {item["path"]: item for item in vault.payload["files"]}
+    assert (
+        by_path["End of day/2026-08-11.csv"]["sha256"]
+        == hashlib.sha256(valid.read_bytes()).hexdigest()
+    )
+    assert by_path["Market evidence/operator-note.txt"]["usable_for_research"] is False
+    assert all(item["first_system_observed_at"] is None for item in by_path.values())
+
+
+def test_same_date_different_content_is_conflict_and_date_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    day = date(2026, 8, 11)
+    first = tmp_path / "first.csv"
+    second = tmp_path / "second.csv"
+    first.write_text(HEADER + _row(day, "ABC", close="100"), encoding="utf-8")
+    second.write_text(HEADER + _row(day, "ABC", close="101"), encoding="utf-8")
+
+    history = load_local_day_end_history((first, second))
+
+    assert history.sessions == ()
+    assert history.conflicting_dates == (day,)
+    assert {item.validation_status for item in history.inspections} == {"CONFLICT"}
+    assert all(item.conflicts == ("MARKET_DATE_SOURCE_CONFLICT",) for item in history.inspections)
+
+
+def test_dynamic_universe_tracks_absence_return_and_never_forward_fills(tmp_path: Path) -> None:
+    first = date(2026, 8, 11)
+    _write_csv(tmp_path, first, [_row(first, "ABC")])
+    _write_csv(tmp_path, first + timedelta(days=1), [_row(first + timedelta(days=1), "XYZ")])
+    _write_csv(tmp_path, first + timedelta(days=2), [_row(first + timedelta(days=2), "ABC")])
+
+    report = build_watchtower_report(load_day_end_sessions(tmp_path), {}, ())
+    universe = {item["trading_code"]: item for item in report["universe_history"]["records"]}
+
+    assert [record["trading_code"] for record in report["records"]] == ["ABC"]
+    assert universe["ABC"]["temporary_absence_dates"] == ["2026-08-12"]
+    assert universe["ABC"]["returned_to_source_dates"] == ["2026-08-13"]
+    assert report["universe_history"]["latest_changes"] == {
+        "FIRST_OBSERVED": [],
+        "NOT_SOURCE_PRESENT": ["XYZ"],
+        "RETURNED_TO_SOURCE": ["ABC"],
+    }
+
+
+def test_feature_windows_readiness_zero_activity_and_current_exclusion() -> None:
+    first = date(2026, 1, 1)
+    prior_39 = tuple(_observation(first + timedelta(days=index)) for index in range(39))
+    current = _observation(first + timedelta(days=40), return_pct="4", volume=100)
+    insufficient = calculate_features(current, prior_39)
+    assert insufficient["volume_multiple"].readiness is FeatureReadiness.INSUFFICIENT_HISTORY
+
+    prior_40 = tuple(
+        _observation(
+            first + timedelta(days=index),
+            return_pct="1" if index % 2 else "-1",
+            volume=1 if index < 20 else 100,
+            trades=1 if index < 20 else 100,
+            value="1" if index < 20 else "100",
+        )
+        for index in range(40)
+    )
+    features = calculate_features(
+        current,
+        prior_40,
+        source_present_sessions=40,
+        total_market_sessions=41,
+        traded_sessions=39,
+    )
+    assert features["volume_multiple"].value == Decimal(100) / Decimal("50.5")
+    assert features["trade_count_multiple"].value == Decimal(10) / Decimal("50.5")
+    assert features["traded_value_multiple"].value == Decimal(1) / Decimal("50.5")
+    assert features["volatility_expansion"].value == Decimal(4)
+    assert features["high_20_observation"].value == "YES"
+    assert features["high_60_observation"].readiness is FeatureReadiness.INSUFFICIENT_HISTORY
+    assert features["daily_return_pct"].readiness is FeatureReadiness.COMPARABILITY_UNKNOWN
+    assert features["intraday_range_pct"].readiness is FeatureReadiness.READY
+    assert features["source_presence_frequency"].value == Decimal(40) / Decimal(41) * 100
+    assert features["traded_session_frequency"].value == Decimal(39) / Decimal(40) * 100
+
+    prior_61 = tuple(
+        _observation(first + timedelta(days=index), volume=999 if index == 0 else 10)
+        for index in range(61)
+    )
+    trailing = calculate_features(current, prior_61)
+    assert trailing["volume_multiple"].value == Decimal(10)
+    assert trailing["high_60_observation"].value == "YES"
+    assert trailing["low_60_observation"].value == "NO"
+
+    zero = _observation(
+        first + timedelta(days=62),
+        volume=0,
+        trades=0,
+        value="0",
+        status=DataStatus.ZERO_ACTIVITY,
+    )
+    zero_features = calculate_features(
+        zero,
+        prior_40,
+        source_present_sessions=41,
+        total_market_sessions=41,
+        traded_sessions=40,
+    )
+    assert zero_features["daily_return_pct"].readiness is FeatureReadiness.DATA_QUALITY_BLOCKED
+    assert zero_features["source_presence_frequency"].readiness is FeatureReadiness.READY
+
+
+def test_mad_zero_and_investigation_queue_contract() -> None:
+    same = robust_zscore(Decimal(0), [Decimal(0)] * 40)
+    different = robust_zscore(Decimal(1), [Decimal(0)] * 40)
+    assert same.value == 0
+    assert different.status is FeatureStatus.UNAVAILABLE
+    assert different.reason == "trailing_mad_is_zero"
+
+    first = date(2026, 1, 1)
+    sessions = tuple(
+        DayEndSession(
+            market_date=first + timedelta(days=index),
+            source_path=Path(f"day-{index}.csv"),
+            source_sha256=f"hash-{index}",
+            observations=(
+                _observation(
+                    first + timedelta(days=index),
+                    return_pct="10" if index == 40 else "0",
+                    volume=10_000 if index == 40 else 100,
+                    trades=1_000 if index == 40 else 10,
+                    value="100" if index == 40 else "1",
+                ),
+            ),
+        )
+        for index in range(41)
+    )
+    report = build_watchtower_report(sessions, {}, ())
+    queue_types = {item["queue_type"] for item in report["investigation_queue"]}
+    assert {
+        "HIGH_RAW_ANOMALY_METADATA_BLOCKED",
+        "EVENT_CONTEXT_REQUIRED",
+        "CORPORATE_ACTION_CHECK_REQUIRED",
+    } <= queue_types
+    assert all(item["trade_queue"] is False for item in report["investigation_queue"])
+
+
+def test_machine_and_markdown_outputs_are_deterministic_and_research_only(tmp_path: Path) -> None:
+    day = date(2026, 8, 13)
+    source = _write_csv(tmp_path, day, [_row(day, "ABC")])
+    report = build_watchtower_report((parse_day_end_file(source),), {}, ())
+
+    assert render_watchtower_csv(report) == render_watchtower_csv(report)
+    markdown = render_watchtower_markdown(report)
+    assert markdown == render_watchtower_markdown(report)
+    text = markdown.decode("utf-8")
+    for heading in (
+        "MARKET OVERVIEW",
+        "VERIFIED HIGH ATTENTION",
+        "VERIFIED WATCH",
+        "UNVERIFIED RAW ANOMALIES",
+        "EVENT CONTEXT",
+        "DATA ISSUES",
+        "INVESTIGATION QUEUE",
+        "FEATURE COVERAGE",
+        "HISTORY DEPTH",
+        "CORPORATE-ACTION LIMITATIONS",
+    ):
+        assert f"## {heading}" in text
+    assert text.count("BUY") == 1
+    assert text.count("SELL") == 1
+    assert "NO BUY/SELL RECOMMENDATIONS" in text
+    assert report["safety"]["broker_dependency_used"] is False
