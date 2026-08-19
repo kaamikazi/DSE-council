@@ -1,4 +1,4 @@
-# DSE Watchtower v0.3
+# DSE Watchtower v0.3.1
 
 Watchtower is a local-only market-intelligence research scanner. It asks which verified
 DSE equities are behaving unusually, what time-valid local evidence exists, and what a
@@ -28,11 +28,12 @@ portable path, SHA-256, byte size, detected dates/codes, provenance class, parse
 validation status, conflicts, observation-time fields, and research usability. Filesystem
 modification time is never represented as publication or receipt time.
 
-Each Day End file is identified from content, not filename. Watchtower enumerates table
-candidates and accepts exactly one populated table containing exactly one market date.
-Equivalent same-date content is deterministically deduplicated. Different same-date
-content becomes `MARKET_DATE_SOURCE_CONFLICT`; every source is preserved and that date is
-excluded. A file containing multiple market dates is ambiguous and rejected fail-closed.
+Each Day End file is identified from content, not filename. Watchtower requires exactly one
+populated, structurally valid table. A valid official multi-date container is canonicalized
+with the same trusted helper used by forward ingestion, then isolated into complete,
+deterministic date-scoped research slices. Logical slice hashes deduplicate equivalent raw
+containers without rewriting either source. Different logical content for the same date
+becomes `MARKET_DATE_SOURCE_CONFLICT`; every source is preserved and that date is excluded.
 
 ## Historical research is not forward evidence
 
@@ -42,9 +43,11 @@ evidence. Market date and acquisition/receipt time are different facts. When rec
 is known, the operator should preserve it in an attested sidecar or evidence record; an
 unknown receipt time remains null. Watchtower never derives it from file modification time.
 
-To backfill, manually save an official single-date DSE Day End HTML/CSV file beneath
-`Market evidence/history`, retain the raw file unchanged, and rerun the CLI. Review the
-vault validation result and history coverage before relying on the new baseline.
+To backfill, manually save an official DSE Day End HTML/CSV file beneath `Market
+evidence/history`, retain the raw file unchanged, and rerun the CLI. Single-date sources
+remain supported. Multi-date sources contribute only validated date slices to historical
+research; they never establish that the forward agent possessed a slice on its market date.
+Review the vault validation result and history coverage before relying on the new baseline.
 
 ## Identity verification
 
@@ -134,7 +137,7 @@ From `backend`:
 
 Defaults are the local evidence roots above, `config/watchtower_instrument_master.csv`,
 `config/watchtower_instrument_master.provenance.json`, `config/watchtower_events.json`, and
-`reports/watchtower/v0.3.0/YYYY-MM-DD`. Existing artifacts are accepted only when byte-
+`reports/watchtower/v0.3.1/YYYY-MM-DD`. Existing artifacts are accepted only when byte-
 identical; different same-date output is not overwritten.
 
 The operational SQLite file is only hashed before and after. Track A's frozen strategy,

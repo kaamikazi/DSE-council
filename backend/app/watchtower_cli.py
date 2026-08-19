@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=REPOSITORY_ROOT / "reports/watchtower/v0.3.0",
+        default=REPOSITORY_ROOT / "reports/watchtower/v0.3.1",
     )
     parser.add_argument(
         "--protected-database",

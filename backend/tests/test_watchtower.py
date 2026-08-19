@@ -294,6 +294,72 @@ def test_run_is_deterministic_and_does_not_mutate_sources_or_database(tmp_path: 
     assert payload["safety"]["network_used"] is False
 
 
+def test_multi_date_run_is_deterministic_research_only_and_operationally_isolated(
+    tmp_path: Path,
+) -> None:
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    first_day = date(2026, 8, 18)
+    second_day = date(2026, 8, 19)
+    rows = HEADER + _row(first_day, "ABC") + _row(second_day, "XYZ")
+    header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
+    data_rows = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split(",")) + "</tr>"
+        for row in rows.strip().splitlines()[1:]
+    )
+    source = inputs / "multi.html"
+    source.write_text(
+        f"<html><table><tr>{header_cells}</tr>{data_rows}</table></html>", encoding="utf-8"
+    )
+    master = tmp_path / "master.csv"
+    master.write_text(
+        "trading_code,company_name,sector,instrument_type,market_category,listing_status,observed_at,source_reference,verification_status\n",
+        encoding="utf-8",
+    )
+    events = tmp_path / "events.json"
+    events.write_text("[]\n", encoding="utf-8")
+    database = tmp_path / "operational.db"
+    database.write_bytes(b"protected-operational-database")
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+    database_hash = hashlib.sha256(database.read_bytes()).hexdigest()
+    output = tmp_path / "reports"
+
+    first = run_watchtower(
+        day_end_directory=inputs,
+        instrument_master_path=master,
+        event_evidence_path=events,
+        output_root=output,
+        protected_database_path=database,
+    )
+    first_artifacts = {name: Path(path).read_bytes() for name, path in first["artifacts"].items()}
+    second = run_watchtower(
+        day_end_directory=inputs,
+        instrument_master_path=master,
+        event_evidence_path=events,
+        output_root=output,
+        protected_database_path=database,
+    )
+    payload = json.loads(Path(first["artifacts"]["json"]).read_text(encoding="utf-8"))
+
+    assert first == second
+    assert first_artifacts == {
+        name: Path(path).read_bytes() for name, path in second["artifacts"].items()
+    }
+    assert first["market_date"] == second_day.isoformat()
+    assert payload["schema"] == "dse_watchtower@0.3.1"
+    assert payload["history_coverage"]["usable_market_dates"] == [
+        first_day.isoformat(),
+        second_day.isoformat(),
+    ]
+    assert payload["evidence_vault"]["policy"]["historical_research_is_forward_evidence"] is False
+    assert payload["safety"]["network_used"] is False
+    assert payload["safety"]["orders_created"] == 0
+    assert payload["safety"]["fills_created"] == 0
+    assert payload["safety"]["transactions_created"] == 0
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == database_hash
+
+
 def _observation(
     day: date,
     code: str = "ABC",
@@ -324,7 +390,7 @@ def _observation(
     )
 
 
-def test_evidence_vault_discovers_hashes_and_rejects_mixed_market_dates(
+def test_evidence_vault_derives_complete_multi_date_research_slices(
     tmp_path: Path,
 ) -> None:
     day_end = tmp_path / "End of day"
@@ -332,7 +398,26 @@ def test_evidence_vault_discovers_hashes_and_rejects_mixed_market_dates(
     first = date(2026, 8, 11)
     valid = _write_csv(day_end, first, [_row(first, "ABC")])
     mixed = day_end / "opaque.html"
-    rows = HEADER + _row(date(2026, 8, 18), "ABC") + _row(date(2026, 8, 19), "ABC")
+    second = date(2026, 8, 18)
+    third = date(2026, 8, 19)
+    rows = (
+        HEADER
+        + _row(second, "ABC")
+        + _row(
+            second,
+            "ZERO",
+            close="0",
+            ycp="50",
+            open_price="0",
+            high="0",
+            low="0",
+            ltp="0",
+            trades=0,
+            value="0",
+            volume=0,
+        )
+        + _row(third, "XYZ")
+    )
     header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
     data_rows = "".join(
         "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split(",")) + "</tr>"
@@ -357,19 +442,105 @@ def test_evidence_vault_discovers_hashes_and_rejects_mixed_market_dates(
     )
     mixed_inspection = inspect_day_end_file(mixed)
 
-    assert [session.market_date for session in vault.history.sessions] == [first]
-    assert mixed_inspection.parser_result == "REJECTED_MULTIPLE_MARKET_DATES"
-    assert mixed_inspection.detected_market_dates == (
-        date(2026, 8, 18),
-        date(2026, 8, 19),
+    assert [session.market_date for session in vault.history.sessions] == [first, second, third]
+    assert mixed_inspection.parser_result == "PARSED_MULTI_DATE_SOURCE_CONTAINER"
+    assert mixed_inspection.validation_status == "VALID"
+    assert mixed_inspection.detected_market_dates == (second, third)
+    assert [len(session.observations) for session in mixed_inspection.sessions] == [2, 1]
+    assert [{item.trading_code for item in session.observations} for session in mixed_inspection.sessions] == [
+        {"ABC", "ZERO"},
+        {"XYZ"},
+    ]
+    zero = next(
+        item for item in mixed_inspection.sessions[0].observations if item.trading_code == "ZERO"
+    )
+    assert zero.data_status is DataStatus.ZERO_ACTIVITY
+    assert zero.close == 0
+    assert inspect_day_end_file(mixed).normalized_date_slice_sha256es == (
+        mixed_inspection.normalized_date_slice_sha256es
     )
     by_path = {item["path"]: item for item in vault.payload["files"]}
     assert (
         by_path["End of day/2026-08-11.csv"]["sha256"]
         == hashlib.sha256(valid.read_bytes()).hexdigest()
     )
+    assert by_path["End of day/opaque.html"]["source_container_kind"] == (
+        "MULTI_DATE_SOURCE_CONTAINER"
+    )
+    assert by_path["End of day/opaque.html"]["usable_for_research"] is True
+    assert by_path["End of day/opaque.html"]["establishes_forward_availability"] is False
+    assert len(by_path["End of day/opaque.html"]["normalized_date_slices"]) == 2
+    assert vault.payload["policy"]["historical_research_is_forward_evidence"] is False
     assert by_path["Market evidence/operator-note.txt"]["usable_for_research"] is False
     assert all(item["first_system_observed_at"] is None for item in by_path.values())
+
+
+def test_duplicate_multi_date_containers_deduplicate_by_logical_slice(tmp_path: Path) -> None:
+    first_day = date(2026, 8, 18)
+    second_day = date(2026, 8, 19)
+    rows = HEADER + _row(first_day, "ABC") + _row(second_day, "XYZ")
+    header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
+    data_rows = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split(",")) + "</tr>"
+        for row in rows.strip().splitlines()[1:]
+    )
+    first = tmp_path / "first.html"
+    second = tmp_path / "second.html"
+    first.write_text(
+        f"<html><table><tr>{header_cells}</tr>{data_rows}</table></html>", encoding="utf-8"
+    )
+    second.write_text(
+        f"<html><p>different raw wrapper</p><table><tr>{header_cells}</tr>"
+        f"{data_rows}</table></html>",
+        encoding="utf-8",
+    )
+
+    history = load_local_day_end_history((first, second))
+
+    assert [session.market_date for session in history.sessions] == [first_day, second_day]
+    assert first.read_bytes() != second.read_bytes()
+    assert {
+        inspection.logical_container_sha256 for inspection in history.inspections
+    } == {history.inspections[0].logical_container_sha256}
+    assert {
+        inspection.normalized_date_slice_sha256es for inspection in history.inspections
+    } == {history.inspections[0].normalized_date_slice_sha256es}
+    assert {inspection.parser_result for inspection in history.inspections} == {
+        "PARSED_MULTI_DATE_SOURCE_CONTAINER",
+        "PARSED_EQUIVALENT_DUPLICATE",
+    }
+
+
+def test_same_date_conflicting_multi_date_slices_fail_closed_per_date(tmp_path: Path) -> None:
+    first_day = date(2026, 8, 18)
+    second_day = date(2026, 8, 19)
+    header_cells = "".join(f"<th>{cell}</th>" for cell in HEADER.strip().split(","))
+
+    def write_container(path: Path, first_close: str) -> None:
+        rows = HEADER + _row(first_day, "ABC", close=first_close) + _row(second_day, "XYZ")
+        data_rows = "".join(
+            "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split(",")) + "</tr>"
+            for row in rows.strip().splitlines()[1:]
+        )
+        path.write_text(
+            f"<html><table><tr>{header_cells}</tr>{data_rows}</table></html>",
+            encoding="utf-8",
+        )
+
+    first = tmp_path / "first.html"
+    second = tmp_path / "second.html"
+    write_container(first, "100")
+    write_container(second, "101")
+
+    history = load_local_day_end_history((first, second))
+
+    assert history.conflicting_dates == (first_day,)
+    assert [session.market_date for session in history.sessions] == [second_day]
+    assert all(
+        inspection.conflicts == ("MARKET_DATE_SOURCE_CONFLICT",)
+        for inspection in history.inspections
+    )
+    assert sum(len(inspection.sessions) for inspection in history.inspections) == 1
 
 
 def test_same_date_different_content_is_conflict_and_date_is_unavailable(

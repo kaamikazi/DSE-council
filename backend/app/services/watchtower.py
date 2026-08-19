@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.services.forward_paper_validation import _candidate_tables
+from app.services.forward_paper_validation import (
+    MULTI_DATE_SOURCE_CONTAINER,
+    _candidate_tables,
+    _parse_dse_logical_source_container,
+)
 from app.services.watchtower_instrument_master import (
     load_instrument_provenance,
     parse_company_listing_html,
@@ -24,7 +28,7 @@ from app.services.watchtower_instrument_master import (
     parse_industry_listing_html,
 )
 
-WATCHTOWER_SCHEMA = "dse_watchtower@0.3.0"
+WATCHTOWER_SCHEMA = "dse_watchtower@0.3.1"
 REPORT_LABELS = {
     "NORMAL",
     "WATCH",
@@ -165,6 +169,9 @@ class DayEndSession:
     source_path: Path
     source_sha256: str
     observations: tuple[MarketObservation, ...]
+    source_container_kind: str = "SINGLE_DATE_SOURCE"
+    logical_container_sha256: str | None = None
+    normalized_date_slice_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -213,6 +220,10 @@ class DayEndFileInspection:
     validation_status: str
     conflicts: tuple[str, ...]
     session: DayEndSession | None
+    sessions: tuple[DayEndSession, ...] = ()
+    source_container_kind: str = "SINGLE_DATE_SOURCE"
+    logical_container_sha256: str | None = None
+    normalized_date_slice_sha256es: tuple[tuple[date, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -417,7 +428,7 @@ def _inspection_conflict(error: WatchtowerError) -> str:
     message = str(error)
     if "exactly one market date" in message:
         return "MULTIPLE_MARKET_DATES"
-    if "Duplicate DSE trading code" in message:
+    if "Duplicate DSE trading code" in message or "Duplicate DSE date/code pair" in message:
         return "DUPLICATE_MARKET_DATE_CODE"
     if "ambiguous populated tables" in message:
         return "AMBIGUOUS_POPULATED_TABLES"
@@ -446,63 +457,110 @@ def inspect_day_end_file(path: Path) -> DayEndFileInspection:
     candidates = [rows for rows in tables if any(required.issubset(row) for row in rows)]
     dates: set[date] = set()
     codes: set[str] = set()
-    populated: list[tuple[date, tuple[MarketObservation, ...]]] = []
-    conflicts: list[str] = []
     for rows in candidates:
         found_dates, found_codes = _detected_day_end_identity(rows)
         dates.update(found_dates)
         codes.update(found_codes)
-        try:
-            parsed = _parse_day_end_table(rows)
-        except WatchtowerError as exc:
-            conflicts.append(_inspection_conflict(exc))
-            continue
-        if parsed is not None:
-            populated.append(parsed)
     digest = hashlib.sha256(raw).hexdigest()
-    if len(populated) == 1:
-        market_date, observations = populated[0]
-        session = DayEndSession(
-            market_date=market_date,
-            source_path=resolved,
-            source_sha256=digest,
-            observations=observations,
-        )
+    try:
+        container = _parse_dse_logical_source_container(raw, resolved.suffix.lower())
+    except RuntimeError as exc:
+        conflict = _inspection_conflict(WatchtowerError(str(exc)))
+        if not candidates:
+            result = "DAY_END_TABLE_NOT_FOUND"
+            conflicts = ("DAY_END_TABLE_NOT_FOUND",)
+        else:
+            result = "NO_VALID_POPULATED_TABLE"
+            conflicts = (conflict,)
         return DayEndFileInspection(
             source_path=resolved,
             source_sha256=digest,
             byte_size=len(raw),
-            detected_market_dates=(market_date,),
-            detected_trading_codes=tuple(item.trading_code for item in observations),
+            detected_market_dates=tuple(sorted(dates)),
+            detected_trading_codes=tuple(sorted(codes)),
             candidate_tables=len(candidates),
-            parser_result="PARSED_SINGLE_MARKET_DATE",
-            validation_status="VALID",
-            conflicts=(),
-            session=session,
+            parser_result=result,
+            validation_status="INVALID",
+            conflicts=conflicts,
+            session=None,
         )
-    if len(populated) > 1:
-        conflicts.append("AMBIGUOUS_POPULATED_TABLES")
-        result = "AMBIGUOUS_POPULATED_TABLES"
-    elif len(dates) > 1:
-        conflicts.append("MULTIPLE_MARKET_DATES")
-        result = "REJECTED_MULTIPLE_MARKET_DATES"
-    elif not candidates:
-        conflicts.append("DAY_END_TABLE_NOT_FOUND")
-        result = "DAY_END_TABLE_NOT_FOUND"
-    else:
-        conflicts.append("NO_VALID_POPULATED_TABLE")
-        result = "NO_VALID_POPULATED_TABLE"
+    source_container_kind = (
+        MULTI_DATE_SOURCE_CONTAINER
+        if len(container["contained_market_dates"]) > 1
+        else "SINGLE_DATE_SOURCE"
+    )
+    sessions: list[DayEndSession] = []
+    slice_hashes: list[tuple[date, str]] = []
+    for date_text in container["contained_market_dates"]:
+        market_date = date.fromisoformat(date_text)
+        slice_payload = container["date_slices"][date_text]
+        try:
+            parsed = _parse_day_end_table(slice_payload["table_rows"])
+        except WatchtowerError as exc:
+            return DayEndFileInspection(
+                source_path=resolved,
+                source_sha256=digest,
+                byte_size=len(raw),
+                detected_market_dates=tuple(sorted(dates)),
+                detected_trading_codes=tuple(sorted(codes)),
+                candidate_tables=len(candidates),
+                parser_result="NO_VALID_POPULATED_TABLE",
+                validation_status="INVALID",
+                conflicts=(_inspection_conflict(exc),),
+                session=None,
+            )
+        if parsed is None or parsed[0] != market_date:
+            raise WatchtowerError("Validated DSE date slice could not be isolated")
+        observations = parsed[1]
+        slice_sha256 = str(slice_payload["normalized_date_slice_sha256"])
+        sessions.append(
+            DayEndSession(
+                market_date=market_date,
+                source_path=resolved,
+                source_sha256=digest,
+                observations=observations,
+                source_container_kind=source_container_kind,
+                logical_container_sha256=str(container["logical_container_sha256"]),
+                normalized_date_slice_sha256=slice_sha256,
+            )
+        )
+        slice_hashes.append((market_date, slice_sha256))
+    if not sessions:
+        return DayEndFileInspection(
+            source_path=resolved,
+            source_sha256=digest,
+            byte_size=len(raw),
+            detected_market_dates=tuple(sorted(dates)),
+            detected_trading_codes=tuple(sorted(codes)),
+            candidate_tables=len(candidates),
+            parser_result="NO_VALID_POPULATED_TABLE",
+            validation_status="INVALID",
+            conflicts=("NO_VALID_POPULATED_TABLE",),
+            session=None,
+        )
+    ordered_sessions = tuple(sorted(sessions, key=lambda item: item.market_date))
+    single_session = ordered_sessions[0] if len(ordered_sessions) == 1 else None
     return DayEndFileInspection(
         source_path=resolved,
         source_sha256=digest,
         byte_size=len(raw),
-        detected_market_dates=tuple(sorted(dates)),
-        detected_trading_codes=tuple(sorted(codes)),
+        detected_market_dates=tuple(session.market_date for session in ordered_sessions),
+        detected_trading_codes=tuple(
+            sorted({item.trading_code for session in ordered_sessions for item in session.observations})
+        ),
         candidate_tables=len(candidates),
-        parser_result=result,
-        validation_status="INVALID",
-        conflicts=tuple(sorted(set(conflicts))),
-        session=None,
+        parser_result=(
+            "PARSED_MULTI_DATE_SOURCE_CONTAINER"
+            if len(ordered_sessions) > 1
+            else "PARSED_SINGLE_MARKET_DATE"
+        ),
+        validation_status="VALID",
+        conflicts=(),
+        session=single_session,
+        sessions=ordered_sessions,
+        source_container_kind=source_container_kind,
+        logical_container_sha256=str(container["logical_container_sha256"]),
+        normalized_date_slice_sha256es=tuple(slice_hashes),
     )
 
 
@@ -529,39 +587,65 @@ def _session_content_sha256(session: DayEndSession) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _research_slice_identity(session: DayEndSession) -> str:
+    return session.normalized_date_slice_sha256 or _session_content_sha256(session)
+
+
 def load_local_day_end_history(paths: Sequence[Path]) -> LocalHistory:
     inspections = [inspect_day_end_file(path) for path in sorted(paths)]
     by_date: defaultdict[date, list[tuple[int, DayEndSession]]] = defaultdict(list)
     for index, inspection in enumerate(inspections):
-        if inspection.session is not None:
-            by_date[inspection.session.market_date].append((index, inspection.session))
+        for session in inspection.sessions:
+            by_date[session.market_date].append((index, session))
     sessions: list[DayEndSession] = []
     conflicting_dates: list[date] = []
+    retained: dict[int, list[DayEndSession]] = {
+        index: list(inspection.sessions) for index, inspection in enumerate(inspections)
+    }
+    duplicate_indexes: set[int] = set()
+    conflict_indexes: set[int] = set()
     for market_date, candidates in sorted(by_date.items()):
-        content_hashes = {_session_content_sha256(session) for _, session in candidates}
+        content_hashes = {_research_slice_identity(session) for _, session in candidates}
         if len(content_hashes) > 1:
             conflicting_dates.append(market_date)
-            for index, _session in candidates:
-                inspections[index] = replace(
-                    inspections[index],
-                    parser_result="MARKET_DATE_SOURCE_CONFLICT",
-                    validation_status="CONFLICT",
-                    conflicts=("MARKET_DATE_SOURCE_CONFLICT",),
-                    session=None,
-                )
+            for index, session in candidates:
+                conflict_indexes.add(index)
+                retained[index].remove(session)
             continue
         primary_index, primary = min(
             candidates,
             key=lambda item: (item[1].source_sha256, str(item[1].source_path)),
         )
         sessions.append(primary)
-        for index, _session in candidates:
+        for index, session in candidates:
             if index != primary_index:
-                inspections[index] = replace(
-                    inspections[index],
-                    parser_result="PARSED_EQUIVALENT_DUPLICATE",
-                    session=None,
-                )
+                duplicate_indexes.add(index)
+                retained[index].remove(session)
+    for index, inspection in enumerate(inspections):
+        retained_sessions = tuple(sorted(retained[index], key=lambda item: item.market_date))
+        retained_single = retained_sessions[0] if len(retained_sessions) == 1 else None
+        if index in conflict_indexes:
+            inspections[index] = replace(
+                inspection,
+                parser_result="MARKET_DATE_SOURCE_CONFLICT",
+                validation_status="CONFLICT",
+                conflicts=("MARKET_DATE_SOURCE_CONFLICT",),
+                session=retained_single,
+                sessions=retained_sessions,
+            )
+        elif index in duplicate_indexes and not retained_sessions:
+            inspections[index] = replace(
+                inspection,
+                parser_result="PARSED_EQUIVALENT_DUPLICATE",
+                session=None,
+                sessions=(),
+            )
+        else:
+            inspections[index] = replace(
+                inspection,
+                session=retained_single,
+                sessions=retained_sessions,
+            )
     return LocalHistory(
         sessions=tuple(sorted(sessions, key=lambda item: item.market_date)),
         inspections=tuple(inspections),
@@ -663,12 +747,24 @@ def build_local_evidence_vault(
                     ],
                     "detected_trading_codes": list(inspection.detected_trading_codes),
                     "source_provenance_class": provenance_class,
+                    "source_container_kind": inspection.source_container_kind,
+                    "logical_container_sha256": inspection.logical_container_sha256,
+                    "normalized_date_slices": [
+                        {
+                            "market_date": market_date.isoformat(),
+                            "normalized_date_slice_sha256": slice_sha256,
+                        }
+                        for market_date, slice_sha256 in (
+                            inspection.normalized_date_slice_sha256es
+                        )
+                    ],
                     "parser_result": inspection.parser_result,
                     "validation_status": inspection.validation_status,
                     "conflicts": list(inspection.conflicts),
                     "first_system_observed_at": None,
                     "semantic_observed_at": None,
-                    "usable_for_research": inspection.session is not None,
+                    "establishes_forward_availability": False,
+                    "usable_for_research": bool(inspection.sessions),
                 }
             )
             continue
@@ -737,7 +833,7 @@ def build_local_evidence_vault(
             }
         )
     payload = {
-        "schema": "dse_watchtower_evidence_vault@0.3.0",
+        "schema": "dse_watchtower_evidence_vault@0.3.1",
         "policy": {
             "network_used": False,
             "filesystem_mtime_used_as_publication_time": False,
@@ -1534,7 +1630,7 @@ def _history_coverage(
         "newest_usable_date": usable_dates[-1].isoformat() if usable_dates else None,
         "longest_chronological_stretch": longest,
         "longest_stretch_definition": (
-            "consecutive_discovered_source dates with usable single-date sessions; "
+            "consecutive discovered source dates with usable date-scoped research sessions; "
             "no exchange-calendar completeness inferred"
         ),
         "total_observations": sum(len(session.observations) for session in sessions),

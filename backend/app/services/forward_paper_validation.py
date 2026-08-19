@@ -242,6 +242,94 @@ def _integer_cell(value: str, *, field: str, symbol: str) -> int:
     return parsed
 
 
+def _parse_dse_logical_source_container(raw: bytes, suffix: str) -> dict[str, Any]:
+    """Validate and canonicalize one populated official DSE Day End table."""
+    populated: list[dict[str, Any]] = []
+    for rows in _candidate_tables(raw, suffix):
+        header_index = next(
+            (
+                index
+                for index, row in enumerate(rows)
+                if set(_DSE_LOGICAL_COLUMNS).issubset(set(row))
+            ),
+            None,
+        )
+        if header_index is None:
+            raise ForwardValidationError("Official DSE EOD logical columns are missing")
+        header = rows[header_index]
+        if len(header) != len(set(header)):
+            raise ForwardValidationError("Official DSE EOD header contains duplicate columns")
+        positions = {column: header.index(column) for column in _DSE_LOGICAL_COLUMNS}
+        logical_rows: list[dict[str, str]] = []
+        source_rows_by_date: dict[str, list[list[str]]] = {}
+        logical_rows_by_date: dict[str, list[dict[str, str]]] = {}
+        pairs: set[tuple[date, str]] = set()
+        for row_number, row in enumerate(rows[header_index + 1 :], header_index + 2):
+            if not any(cell.strip() for cell in row):
+                continue
+            if len(row) < len(header):
+                raise ForwardValidationError(f"Malformed DSE row {row_number}")
+            date_text = _canonical_source_cell(row[positions["DATE"]])
+            try:
+                row_date = date.fromisoformat(date_text)
+            except ValueError as exc:
+                raise ForwardValidationError(f"Invalid market date on row {row_number}") from exc
+            symbol = _canonical_source_cell(row[positions["TRADING CODE"]]).upper()
+            if not _DSE_SYMBOL.fullmatch(symbol):
+                raise ForwardValidationError(f"Invalid DSE symbol on row {row_number}")
+            pair = (row_date, symbol)
+            if pair in pairs:
+                raise ForwardValidationError(
+                    f"Duplicate DSE date/code pair: {row_date.isoformat()} {symbol}"
+                )
+            pairs.add(pair)
+            canonical = {
+                column: _canonical_source_cell(row[positions[column]])
+                for column in _DSE_LOGICAL_COLUMNS
+            }
+            canonical["DATE"] = row_date.isoformat()
+            canonical["TRADING CODE"] = symbol
+            for column in _DSE_DECIMAL_COLUMNS:
+                _decimal_cell(canonical[column], field=column, symbol=symbol)
+            for column in _DSE_INTEGER_COLUMNS:
+                _integer_cell(canonical[column], field=column, symbol=symbol)
+            logical_rows.append(canonical)
+            source_rows_by_date.setdefault(date_text, []).append(row)
+            logical_rows_by_date.setdefault(date_text, []).append(canonical)
+        if not logical_rows:
+            continue
+        logical_bytes = _canonical_logical_rows_bytes(logical_rows)
+        date_slices: dict[str, dict[str, Any]] = {}
+        for market_date, slice_rows in sorted(logical_rows_by_date.items()):
+            slice_bytes = _canonical_logical_rows_bytes(slice_rows)
+            date_slices[market_date] = {
+                "table_rows": [header, *source_rows_by_date[market_date]],
+                "date_slice_bytes": slice_bytes,
+                "normalized_date_slice_sha256": hashlib.sha256(slice_bytes).hexdigest(),
+                "slice_row_count": len(slice_rows),
+            }
+        populated.append(
+            {
+                "logical_container_bytes": logical_bytes,
+                "logical_container_sha256": hashlib.sha256(logical_bytes).hexdigest(),
+                "contained_market_dates": sorted(date_slices),
+                "source_rows_by_market_date": {
+                    market_date: len(source_rows_by_date[market_date])
+                    for market_date in sorted(source_rows_by_date)
+                },
+                "source_table_schema": [_canonical_source_cell(cell) for cell in header],
+                "date_slices": date_slices,
+            }
+        )
+    if not populated:
+        raise ForwardValidationError("Official DSE EOD file contains no observations")
+    if len(populated) != 1:
+        raise ForwardValidationError(
+            "Official DSE EOD HTML contains ambiguous populated matching tables"
+        )
+    return populated[0]
+
+
 def _decimal_text(value: Decimal) -> str:
     text = format(value, "f")
     if "." in text:
@@ -665,102 +753,31 @@ class ForwardPaperValidationRunner:
     def _parse_manual_container(
         raw: bytes, suffix: str, claimed_market_date: date
     ) -> dict[str, Any]:
-        populated: list[dict[str, Any]] = []
-        for rows in _candidate_tables(raw, suffix):
-            header_index = next(
-                (
-                    index
-                    for index, row in enumerate(rows)
-                    if set(_DSE_LOGICAL_COLUMNS).issubset(set(row))
-                ),
-                None,
-            )
-            if header_index is None:
-                raise ForwardValidationError("Official DSE EOD logical columns are missing")
-            header = rows[header_index]
-            if len(header) != len(set(header)):
-                raise ForwardValidationError("Official DSE EOD header contains duplicate columns")
-            positions = {column: header.index(column) for column in _DSE_LOGICAL_COLUMNS}
-            source_rows: list[list[str]] = []
-            logical_rows: list[dict[str, str]] = []
-            pairs: set[tuple[date, str]] = set()
-            rows_by_date: dict[str, int] = {}
-            rows_for_date: list[list[str]] = []
-            for row_number, row in enumerate(rows[header_index + 1 :], header_index + 2):
-                if not any(cell.strip() for cell in row):
-                    continue
-                if len(row) < len(header):
-                    raise ForwardValidationError(f"Malformed DSE row {row_number}")
-                date_text = _canonical_source_cell(row[positions["DATE"]])
-                try:
-                    row_date = date.fromisoformat(date_text)
-                except ValueError as exc:
-                    raise ForwardValidationError(
-                        f"Invalid market date on row {row_number}"
-                    ) from exc
-                symbol = _canonical_source_cell(row[positions["TRADING CODE"]]).upper()
-                if not _DSE_SYMBOL.fullmatch(symbol):
-                    raise ForwardValidationError(f"Invalid DSE symbol on row {row_number}")
-                pair = (row_date, symbol)
-                if pair in pairs:
-                    raise ForwardValidationError(
-                        f"Duplicate DSE date/code pair: {row_date.isoformat()} {symbol}"
-                    )
-                pairs.add(pair)
-                canonical = {
-                    column: _canonical_source_cell(row[positions[column]])
-                    for column in _DSE_LOGICAL_COLUMNS
-                }
-                canonical["DATE"] = row_date.isoformat()
-                canonical["TRADING CODE"] = symbol
-                for column in _DSE_DECIMAL_COLUMNS:
-                    _decimal_cell(canonical[column], field=column, symbol=symbol)
-                for column in _DSE_INTEGER_COLUMNS:
-                    _integer_cell(canonical[column], field=column, symbol=symbol)
-                logical_rows.append(canonical)
-                source_rows.append(row)
-                key = row_date.isoformat()
-                rows_by_date[key] = rows_by_date.get(key, 0) + 1
-                if row_date == claimed_market_date:
-                    rows_for_date.append(row)
-            if not source_rows:
-                continue
-            logical_bytes = _canonical_logical_rows_bytes(logical_rows)
-            slice_rows = [
-                row for row in logical_rows if row["DATE"] == claimed_market_date.isoformat()
-            ]
-            if not slice_rows:
-                raise ForwardValidationError(
-                    f"Requested market date is absent from source container: {claimed_market_date}"
-                )
-            slice_bytes = _canonical_logical_rows_bytes(slice_rows)
-            parsed_slice = ForwardPaperValidationRunner._parse_manual_table(
-                [header, *rows_for_date], claimed_market_date
-            )
-            if parsed_slice is None:
-                raise ForwardValidationError("Requested market-date slice contains no observations")
-            populated.append(
-                {
-                    **parsed_slice,
-                    "source_container_kind": MULTI_DATE_SOURCE_CONTAINER,
-                    "logical_container_bytes": logical_bytes,
-                    "logical_container_sha256": hashlib.sha256(logical_bytes).hexdigest(),
-                    "contained_market_dates": sorted(rows_by_date),
-                    "source_rows_by_market_date": dict(sorted(rows_by_date.items())),
-                    "source_table_schema": [_canonical_source_cell(cell) for cell in header],
-                    "date_slice_bytes": slice_bytes,
-                    "normalized_date_slice_sha256": hashlib.sha256(slice_bytes).hexdigest(),
-                    "slice_market_date": claimed_market_date.isoformat(),
-                    "slice_row_count": len(slice_rows),
-                }
-            )
-        if not populated:
-            raise ForwardValidationError("Official DSE EOD file contains no observations")
-        if len(populated) != 1:
+        container = _parse_dse_logical_source_container(raw, suffix)
+        market_date = claimed_market_date.isoformat()
+        slice_payload = container["date_slices"].get(market_date)
+        if slice_payload is None:
             raise ForwardValidationError(
-                "Official DSE EOD HTML contains ambiguous populated matching tables"
+                f"Requested market date is absent from source container: {claimed_market_date}"
             )
-        return populated[0]
+        parsed_slice = ForwardPaperValidationRunner._parse_manual_table(
+            slice_payload["table_rows"], claimed_market_date
+        )
+        if parsed_slice is None:
+            raise ForwardValidationError("Requested market-date slice contains no observations")
+        return {
+            **parsed_slice,
+            "source_container_kind": MULTI_DATE_SOURCE_CONTAINER,
+            "logical_container_bytes": container["logical_container_bytes"],
+            "logical_container_sha256": container["logical_container_sha256"],
+            "contained_market_dates": container["contained_market_dates"],
+            "source_rows_by_market_date": container["source_rows_by_market_date"],
+            "source_table_schema": container["source_table_schema"],
+            "date_slice_bytes": slice_payload["date_slice_bytes"],
+            "normalized_date_slice_sha256": slice_payload["normalized_date_slice_sha256"],
+            "slice_market_date": market_date,
+            "slice_row_count": slice_payload["slice_row_count"],
+        }
 
     def _manual_runs(self, session: PaperSession) -> list[PaperSessionRun]:
         return self._runs(session, MANUAL_INGEST_RUN_TYPE)
