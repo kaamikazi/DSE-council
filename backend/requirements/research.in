@@ -1,0 +1,8 @@
+# Research-only dependencies for the cross-sectional ML research stream.
+# Deliberately NOT part of runtime.in: the production runtime stays ML-free.
+# See docs/research/DSE_DISTILLATION_ARCHITECTURE.md section 6.
+-r runtime.in
+lightgbm==4.6.0
+scikit-learn==1.7.2
+scipy==1.16.2
+pyarrow==21.0.0

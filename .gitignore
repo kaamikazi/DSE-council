@@ -55,6 +55,7 @@ data/research_datasets/
 data/reports/
 data/process-state/
 data/cache/*
+data/research_cache/
 backend/data/
 
 # Operator imports are private by default; retain only public templates/fixtures.
