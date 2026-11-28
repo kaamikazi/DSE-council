@@ -846,34 +846,106 @@ def _curve_window(curve: Sequence[Mapping[str, Any]], *, start: int, end: int) -
     }
 
 
+# Purge gap between adjacent evaluation segments.
+#
+# A segment's opening sessions are driven by a rebalance decided BEFORE the
+# segment began, so without a gap the first stretch of every segment is really
+# reporting the previous segment's decision. Dropping one full rebalance
+# interval makes each segment measure allocations chosen inside it. Three months
+# is the longest rebalance interval among this function's callers (absolute
+# momentum rebalances quarterly; this module's own strategy is monthly).
+#
+# This is NOT a Lopez de Prado label purge, and must not be described as one.
+# That purge exists to stop a FITTED model from seeing test-period information.
+# Nothing here is fitted: every parameter is pre-declared, so no segment can
+# leak into another through a trained object, and purging the full 13-month
+# momentum lookback would discard history for no methodological gain.
+#
+# Purged sessions are evaluated by no segment. They are dropped, not reassigned.
+SEGMENT_PURGE_MONTHS = 3
+
+
+def _purged_segment_start(curve: Sequence[Mapping[str, Any]], boundary: int) -> int:
+    """First index at or after `boundary` that clears the purge gap."""
+    boundary_month = _month_index(date.fromisoformat(str(curve[boundary]["timestamp"])[:10]))
+    required_month = boundary_month + SEGMENT_PURGE_MONTHS
+    for index in range(boundary, len(curve)):
+        day = date.fromisoformat(str(curve[index]["timestamp"])[:10])
+        if _month_index(day) >= required_month:
+            return index
+    return len(curve)
+
+
 def walk_forward_analysis(run: PortfolioRun) -> dict[str, Any]:
-    """Fixed-parameter expanding-window partitions; holdouts are never optimized."""
+    """Purged chronological segmentation of ONE fixed-parameter run.
+
+    This is deliberately not walk-forward optimization and must never be
+    reported as such. There is no training step, no parameter search and no
+    refitting between segments: the configuration is pre-declared and identical
+    everywhere. What the segments establish is the weaker, honest claim that the
+    one declared configuration behaved consistently across separate stretches of
+    history rather than depending on a single favourable period.
+
+    Every segment after the first drops its opening `SEGMENT_PURGE_MONTHS` so
+    that it scores rebalances taken inside the segment.
+    """
     count = len(run.equity_curve)
     boundaries = [int(count * fraction) for fraction in (0.4, 0.6, 0.8, 1.0)]
     partitions: list[dict[str, Any]] = []
-    holdout_start = boundaries[0]
-    for index, holdout_end in enumerate(boundaries[1:], start=1):
-        holdout = _curve_window(run.equity_curve, start=holdout_start, end=holdout_end)
+    purged_sessions = 0
+    for index, (segment_start, segment_end) in enumerate(
+        zip(boundaries[:-1], boundaries[1:], strict=True), start=1
+    ):
+        # Segment 1 needs no purge: only warm-up history precedes it, and warm-up
+        # is never scored as a segment, so no evaluated window is contaminated.
+        evaluation_start = (
+            segment_start if index == 1 else _purged_segment_start(run.equity_curve, segment_start)
+        )
+        purged = evaluation_start - segment_start
+        purged_sessions += purged
+        if segment_end - evaluation_start < 2:
+            raise ValueError(
+                f"Segment {index} retains {segment_end - evaluation_start} sessions after a "
+                f"{SEGMENT_PURGE_MONTHS}-month purge. This series is too short for purged "
+                "segmentation; its results must not be presented as out-of-sample."
+            )
         partitions.append(
             {
                 "partition": index,
-                "training_start": str(run.equity_curve[0]["timestamp"])[:10],
-                "training_end": str(run.equity_curve[holdout_start - 1]["timestamp"])[:10],
+                # Sessions the strategy could already see. Not a training window:
+                # nothing is fitted from them.
+                "available_history_start": str(run.equity_curve[0]["timestamp"])[:10],
+                "available_history_end": str(run.equity_curve[segment_start - 1]["timestamp"])[:10],
                 "parameters_selected_on_training": False,
-                "holdout": holdout,
+                "refitting_performed": False,
+                "purge_months": 0 if index == 1 else SEGMENT_PURGE_MONTHS,
+                "purged_sessions": purged,
+                "holdout": _curve_window(
+                    run.equity_curve, start=evaluation_start, end=segment_end
+                ),
             }
         )
-        holdout_start = holdout_end
     combined = _curve_window(run.equity_curve, start=boundaries[0], end=count)
     positive = sum(
         float(item["holdout"]["metrics"]["total_return_percent"]) > 0 for item in partitions
     )
     return {
-        "method": "chronological_expanding_window_fixed_parameters",
+        "method": "purged_chronological_segmentation_of_one_fixed_parameter_run",
+        "is_walk_forward_optimization": False,
+        "walk_forward_optimization_absent_reason": (
+            "every parameter is pre-declared; no segment trains, searches or refits anything"
+        ),
         "random_splits": False,
         "holdout_optimization": False,
+        "purge_months": SEGMENT_PURGE_MONTHS,
+        "purged_sessions": purged_sessions,
+        "segments_share_rebalance_decisions": False,
         "partitions": partitions,
+        # One continuous span, so it has no internal segment boundary to purge.
+        # It is NOT the concatenation of the purged segments above and spans the
+        # gaps they dropped.
         "combined_holdout": combined,
+        "combined_holdout_spans_purge_gaps": True,
         "positive_holdouts": positive,
         "holdout_count": len(partitions),
     }

@@ -1,4 +1,4 @@
-# DSE Watchtower v0.3.1
+# DSE Watchtower v0.4.0
 
 Watchtower is a local-only market-intelligence research scanner. It asks which verified
 DSE equities are behaving unusually, what time-valid local evidence exists, and what a
@@ -87,6 +87,34 @@ Every feature reports one readiness state: `READY`, `INSUFFICIENT_HISTORY`,
 never proves an action. Official manual action records may preserve event/effective/ex/
 record dates and source hash, but Watchtower creates no adjustment factor.
 
+## Corporate-action comparability
+
+`--corporate-action-calendar <recovery.json>` supplies a calendar built by
+[corporate-action recovery](CORPORATE_ACTION_RECOVERY.md). It is **opt-in**: without it,
+every cross-session comparison behaves exactly as in v0.3.x.
+
+With one, each feature is resolved over exactly the window it reads — one session for the
+daily return and opening gap, 20 or 60 for the high/low observations, the full trailing
+window for the robust and volatility features — so a 20-session feature is not penalised
+by an action 55 sessions ago.
+
+| `calendar_status` | Meaning | Readiness |
+| --- | --- | --- |
+| `NO_ACTION_ON_RECORD` | Window covered, no suspected action inside it | `READY` |
+| `ACTION_ON_RECORD` | Suspected action inside the window | `COMPARABILITY_UNKNOWN` |
+| `OUTSIDE_CALENDAR_COVERAGE` | Window reaches past what the calendar covers | `COMPARABILITY_UNKNOWN` |
+| `SYMBOL_NOT_IN_CALENDAR` | No trustworthy coverage for this code | `COMPARABILITY_UNKNOWN` |
+
+Coverage is the binding constraint, and the report states it. A calendar recovered from an
+archive ending 2026-01-22 cannot resolve a comparison made in August 2026: those sessions
+return `OUTSIDE_CALENDAR_COVERAGE` and stay unknown, because an unrecorded action could sit
+in the uncovered months. A symbol whose divergence was never explained carries no coverage
+at all rather than being read as "nothing happened".
+
+`raw_prices_adjusted` remains `false` in every branch. A calendar tells Watchtower whether a
+comparison is safe; it never licenses Watchtower to adjust an official raw observation, and
+every candidate it carries is `corporate_action_suspected` awaiting review.
+
 ## Frozen attention score
 
 The score is visible observable-anomaly severity, not confidence, alpha, expected return,
@@ -137,7 +165,7 @@ From `backend`:
 
 Defaults are the local evidence roots above, `config/watchtower_instrument_master.csv`,
 `config/watchtower_instrument_master.provenance.json`, `config/watchtower_events.json`, and
-`reports/watchtower/v0.3.1/YYYY-MM-DD`. Existing artifacts are accepted only when byte-
+`reports/watchtower/v0.4.0/YYYY-MM-DD`. Existing artifacts are accepted only when byte-
 identical; different same-date output is not overwritten.
 
 The operational SQLite file is only hashed before and after. Track A's frozen strategy,

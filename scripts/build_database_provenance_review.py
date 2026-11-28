@@ -225,7 +225,7 @@ def _report_conflicts() -> list[dict[str, Any]]:
     findings.extend(
         [
             {
-                "report": "docs/PRE_CAMPAIGN_APPROVAL.md",
+                "report": "docs/legacy/PRE_CAMPAIGN_APPROVAL.md",
                 "absolute_path": str(
                     (ROOT / "docs" / "PRE_CAMPAIGN_APPROVAL.md").resolve()
                 ),

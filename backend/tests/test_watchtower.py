@@ -7,6 +7,11 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from app.services.corporate_action_recovery import (
+    CalendarAction,
+    CorporateActionCalendar,
+    StepClassification,
+)
 from app.services.watchtower import (
     DataStatus,
     DayEndSession,
@@ -346,7 +351,7 @@ def test_multi_date_run_is_deterministic_research_only_and_operationally_isolate
         name: Path(path).read_bytes() for name, path in second["artifacts"].items()
     }
     assert first["market_date"] == second_day.isoformat()
-    assert payload["schema"] == "dse_watchtower@0.3.1"
+    assert payload["schema"] == "dse_watchtower@0.4.0"
     assert payload["history_coverage"]["usable_market_dates"] == [
         first_day.isoformat(),
         second_day.isoformat(),
@@ -702,3 +707,125 @@ def test_machine_and_markdown_outputs_are_deterministic_and_research_only(tmp_pa
     assert text.count("SELL") == 1
     assert "NO BUY/SELL RECOMMENDATIONS" in text
     assert report["safety"]["broker_dependency_used"] is False
+
+
+def _calendar(
+    *,
+    code: str = "ABC",
+    coverage: tuple[date, date],
+    actions: tuple[tuple[date, str], ...] = (),
+    statuses: tuple[str, ...] = ("CANDIDATES_RECOVERED",),
+) -> CorporateActionCalendar:
+    return CorporateActionCalendar(
+        schema="dse_corporate_action_recovery@0.1.0",
+        source_sha256="0" * 64,
+        coverage={code: coverage} if statuses else {},
+        actions={
+            code: tuple(
+                CalendarAction(
+                    effective_date=day,
+                    factor=Decimal(factor),
+                    classification=StepClassification.DECLARED_RATIO_MATCH,
+                )
+                for day, factor in actions
+            )
+        }
+        if actions
+        else {},
+    )
+
+
+def _series(first: date, sessions: int = 61) -> tuple[MarketObservation, ...]:
+    return tuple(_observation(first + timedelta(days=index)) for index in range(sessions))
+
+
+def test_without_a_calendar_price_comparability_is_unchanged() -> None:
+    first = date(2024, 1, 1)
+    prior = _series(first)
+    current = _observation(first + timedelta(days=61), return_pct="6")
+    features = calculate_features(current, prior)
+    for name in ("daily_return_pct", "opening_gap_pct", "high_20_observation"):
+        assert features[name].readiness is FeatureReadiness.COMPARABILITY_UNKNOWN
+        assert features[name].reason == "no_local_corporate_action_comparability_evidence"
+
+
+def test_calendar_with_no_action_in_window_resolves_comparability() -> None:
+    first = date(2024, 1, 1)
+    prior = _series(first)
+    current = _observation(first + timedelta(days=61), return_pct="6")
+    calendar = _calendar(coverage=(date(2020, 1, 1), date(2026, 12, 31)))
+    features = calculate_features(current, prior, calendar=calendar)
+    for name in ("daily_return_pct", "opening_gap_pct", "high_20_observation"):
+        assert features[name].readiness is FeatureReadiness.READY
+        assert features[name].reason is None
+
+
+def test_suspected_action_inside_the_window_keeps_the_comparison_unknown() -> None:
+    first = date(2024, 1, 1)
+    prior = _series(first)
+    current = _observation(first + timedelta(days=61), return_pct="6")
+    calendar = _calendar(
+        coverage=(date(2020, 1, 1), date(2026, 12, 31)),
+        actions=((first + timedelta(days=55), "1.15"),),
+    )
+    features = calculate_features(current, prior, calendar=calendar)
+    assert features["daily_return_pct"].readiness is FeatureReadiness.READY
+    for name in ("high_20_observation", "high_60_observation"):
+        assert features[name].readiness is FeatureReadiness.COMPARABILITY_UNKNOWN
+        assert features[name].reason == "suspected_action_in_comparison_window"
+
+
+def test_window_outside_calendar_coverage_names_the_gap() -> None:
+    # The real case: Day End evidence from August 2026 against a calendar whose
+    # archive ended in January 2026.
+    first = date(2026, 8, 1)
+    prior = _series(first, sessions=20)
+    current = _observation(first + timedelta(days=20), return_pct="6")
+    calendar = _calendar(coverage=(date(2012, 10, 1), date(2026, 1, 22)))
+    features = calculate_features(current, prior, calendar=calendar)
+    reason = features["daily_return_pct"].reason
+    assert features["daily_return_pct"].readiness is FeatureReadiness.COMPARABILITY_UNKNOWN
+    assert reason is not None
+    assert reason.startswith("comparison_window_outside_calendar_coverage")
+    assert "2026-01-22" in reason
+
+
+def test_symbol_absent_from_the_calendar_is_not_read_as_no_action() -> None:
+    first = date(2024, 1, 1)
+    prior = _series(first)
+    current = _observation(first + timedelta(days=61), return_pct="6", code="ZZZ")
+    calendar = _calendar(coverage=(date(2020, 1, 1), date(2026, 12, 31)))
+    features = calculate_features(current, prior, calendar=calendar)
+    assert features["daily_return_pct"].readiness is FeatureReadiness.COMPARABILITY_UNKNOWN
+    assert (
+        features["daily_return_pct"].reason == "symbol_absent_from_corporate_action_calendar"
+    )
+
+
+def test_trailing_features_follow_the_full_window_verdict() -> None:
+    first = date(2024, 1, 1)
+    prior = tuple(
+        _observation(first + timedelta(days=index), return_pct="1" if index % 2 else "-1")
+        for index in range(61)
+    )
+    current = _observation(first + timedelta(days=61), return_pct="9")
+    resolved = calculate_features(
+        current, prior, calendar=_calendar(coverage=(date(2020, 1, 1), date(2026, 12, 31)))
+    )
+    assert resolved["trailing_realized_volatility_pct"].readiness is FeatureReadiness.READY
+    blocked = calculate_features(
+        current,
+        prior,
+        calendar=_calendar(
+            coverage=(date(2020, 1, 1), date(2026, 12, 31)),
+            actions=((first + timedelta(days=5), "1.50"),),
+        ),
+    )
+    assert (
+        blocked["trailing_realized_volatility_pct"].readiness
+        is FeatureReadiness.COMPARABILITY_UNKNOWN
+    )
+    assert (
+        blocked["trailing_realized_volatility_pct"].reason
+        == "suspected_action_in_comparison_window"
+    )

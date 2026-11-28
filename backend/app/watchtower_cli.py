@@ -55,13 +55,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=REPOSITORY_ROOT / "reports/watchtower/v0.3.1",
+        default=REPOSITORY_ROOT / "reports/watchtower/v0.4.0",
     )
     parser.add_argument(
         "--protected-database",
         type=Path,
         default=OPERATIONAL_SQLITE_PATH,
         help="File hashed before and after the scan; it is never opened as a database",
+    )
+    parser.add_argument(
+        "--corporate-action-calendar",
+        type=Path,
+        default=None,
+        help=(
+            "Optional corporate_action_recovery.json. Supplying it resolves cross-session"
+            " price comparability inside the sessions that calendar covers; omitting it"
+            " leaves every such comparison COMPARABILITY_UNKNOWN"
+        ),
     )
     return parser
 
@@ -86,6 +96,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         instrument_provenance_path=args.instrument_provenance,
         market_evidence_directory=args.market_evidence_dir,
         repository_root=REPOSITORY_ROOT,
+        corporate_action_calendar_path=args.corporate_action_calendar,
     )
     if master_build is not None:
         result["instrument_master_build"] = master_build.payload()

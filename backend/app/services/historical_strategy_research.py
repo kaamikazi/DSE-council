@@ -19,6 +19,16 @@ REGISTERED_PARAMETERS: dict[str, int] = {"fast": 20, "slow": 50}
 PARAMETER_GRID = tuple(
     {"fast": fast, "slow": slow} for fast in (10, 20, 30) for slow in (40, 50, 75) if fast < slow
 )
+# Purge gap, in sessions, between a training block and the window used to score it
+# (Lopez de Prado 2018, "The 10 Reasons Most Machine Learning Funds Fail").
+#
+# Unlike the pre-declared portfolio strategies, this surface DOES select parameters:
+# it scores all nine grid pairs on a training block and carries the winner forward.
+# That makes the purge mandatory rather than cosmetic. A moving-average decision on
+# the first validation session reads up to `slow` prior closes, so without a gap the
+# winning pair is scored partly on the same sessions that chose it, and the result is
+# not out-of-sample. The gap must therefore cover the longest lookback in the grid.
+PURGE_SESSIONS = max(item["slow"] for item in PARAMETER_GRID)
 FEE_SCENARIOS = {
     "low_cost_research": Decimal("0.10"),
     "current_conservative_draft": Decimal("0.40"),
@@ -30,6 +40,17 @@ SLIPPAGE_SCENARIOS = {
     "pessimistic": Decimal("0.25"),
     "severe_stress": Decimal("0.50"),
 }
+# Risk-free reference used for every excess-return ratio (Sharpe, Sortino).
+# A zero risk-free rate silently inflates Sharpe; in Bangladesh the 364-day T-bill
+# and bank FDR alternatives are far from zero, so excess return is the only honest
+# basis for comparison.
+#
+# THIS DEFAULT IS AN UNVERIFIED PLACEHOLDER. Replace it with a sourced series from
+# Bangladesh Bank published yields before publishing any result. Every metrics
+# payload now reports the rate it used, and `breakeven_risk_free_percent` states
+# the rate at which each strategy's edge disappears entirely.
+RISK_FREE_ANNUAL_PERCENT = Decimal("8.00")
+
 BASELINE_FEE_PERCENT = Decimal("0.40")
 BASELINE_SLIPPAGE_PERCENT = Decimal("0.25")
 STARTING_CAPITAL = Decimal("1000000")
@@ -253,7 +274,16 @@ def _closed_trade_stats(trades: list[Trade]) -> dict[str, Any]:
     }
 
 
-def _curve_metrics(curve: list[dict[str, object]], starting_capital: float) -> dict[str, Any]:
+def _curve_metrics(
+    curve: list[dict[str, object]],
+    starting_capital: float,
+    risk_free_annual_percent: float | None = None,
+) -> dict[str, Any]:
+    risk_free = (
+        float(RISK_FREE_ANNUAL_PERCENT)
+        if risk_free_annual_percent is None
+        else risk_free_annual_percent
+    ) / 100
     values = [float(cast(float | int, item["equity"])) for item in curve]
     timestamps = [str(item["timestamp"])[:10] for item in curve]
     returns = [values[index] / values[index - 1] - 1 for index in range(1, len(values))]
@@ -290,8 +320,15 @@ def _curve_metrics(curve: list[dict[str, object]], starting_capital: float) -> d
         "total_return_percent": total_return * 100,
         "annualized_return_percent": annualized * 100,
         "volatility_percent": volatility * 100,
-        "sharpe_ratio": annualized / volatility if volatility else None,
-        "sortino_ratio": annualized / downside_deviation if downside_deviation else None,
+        "risk_free_annual_percent": risk_free * 100,
+        "excess_return_percent": (annualized - risk_free) * 100,
+        # Breakeven risk-free rate: the rate at which this strategy's excess return
+        # reaches zero. Above it, holding the risk-free asset dominates.
+        "breakeven_risk_free_percent": annualized * 100,
+        "sharpe_ratio": (annualized - risk_free) / volatility if volatility else None,
+        "sortino_ratio": (annualized - risk_free) / downside_deviation
+        if downside_deviation
+        else None,
         "calmar_ratio": annualized / abs(max_drawdown) if max_drawdown else None,
         "maximum_drawdown_percent": max_drawdown * 100,
         "drawdown_duration_bars": longest_bars,
@@ -519,7 +556,20 @@ def _metric_on_window(result: BacktestResult, start: int, end: int) -> dict[str,
 
 
 def walk_forward_analysis(bars: dict[str, list[HistoricalBar]]) -> dict[str, Any]:
-    output: dict[str, Any] = {"symbols": {}, "final_holdout_untouched_during_tuning": True}
+    """Purged walk-forward parameter selection with an embargoed final holdout.
+
+    Each partition selects a grid pair on its training block, then scores that pair
+    on a validation window separated from the block by `PURGE_SESSIONS`. The final
+    holdout is embargoed by the same gap, so no session that shaped a selection can
+    also appear in the window used to judge it.
+    """
+    output: dict[str, Any] = {
+        "symbols": {},
+        "final_holdout_untouched_during_tuning": True,
+        "purge_sessions": PURGE_SESSIONS,
+        "purge_basis": "longest moving-average lookback in PARAMETER_GRID",
+        "embargo_applied_before_final_holdout": True,
+    }
     for symbol, rows in bars.items():
         holdout_start = int(len(rows) * 0.80)
         pre = rows[:holdout_start]
@@ -531,8 +581,15 @@ def walk_forward_analysis(bars: dict[str, list[HistoricalBar]]) -> dict[str, Any
         prior_end = 0
         for index, train_end in enumerate(split_points):
             validation_end = split_points[index + 1] if index + 1 < len(split_points) else len(pre)
-            if validation_end - train_end < 2:
-                continue
+            validation_start = train_end + PURGE_SESSIONS
+            if validation_end - validation_start < 2:
+                raise ValueError(
+                    f"{symbol} partition {index + 1} retains "
+                    f"{validation_end - validation_start} validation sessions after a "
+                    f"{PURGE_SESSIONS}-session purge. This series is too short for purged "
+                    "walk-forward selection; its results must not be presented as "
+                    "out-of-sample."
+                )
             train_scores: list[tuple[float, dict[str, int]]] = []
             for parameters in PARAMETER_GRID:
                 result = run_symbol(symbol, rows[:train_end], parameters=parameters)
@@ -542,7 +599,7 @@ def walk_forward_analysis(bars: dict[str, list[HistoricalBar]]) -> dict[str, Any
                 train_scores, key=lambda item: (item[0], -item[1]["fast"], -item[1]["slow"])
             )[1]
             combined_run = run_symbol(symbol, rows[:validation_end], parameters=selected)
-            validation_metrics = _metric_on_window(combined_run, train_end, validation_end)
+            validation_metrics = _metric_on_window(combined_run, validation_start, validation_end)
             validation_scores[(selected["fast"], selected["slow"])].append(
                 float(validation_metrics.get("total_return_percent") or 0.0)
             )
@@ -551,7 +608,10 @@ def walk_forward_analysis(bars: dict[str, list[HistoricalBar]]) -> dict[str, Any
                     "partition": f"walk_forward_{index + 1}",
                     "training_start": rows[0].timestamp.date().isoformat(),
                     "training_end": rows[train_end - 1].timestamp.date().isoformat(),
-                    "validation_start": rows[train_end].timestamp.date().isoformat(),
+                    "purge_sessions": PURGE_SESSIONS,
+                    "purge_start": rows[train_end].timestamp.date().isoformat(),
+                    "purge_end": rows[validation_start - 1].timestamp.date().isoformat(),
+                    "validation_start": rows[validation_start].timestamp.date().isoformat(),
                     "validation_end": rows[validation_end - 1].timestamp.date().isoformat(),
                     "selected_parameters": selected,
                     "out_of_sample_metrics": validation_metrics,
@@ -566,19 +626,30 @@ def walk_forward_analysis(bars: dict[str, list[HistoricalBar]]) -> dict[str, Any
             reverse=True,
         )
         holdout_parameters = {"fast": ranked[0][0][0], "slow": ranked[0][0][1]}
+        holdout_evaluation_start = holdout_start + PURGE_SESSIONS
+        if len(rows) - holdout_evaluation_start < 2:
+            raise ValueError(
+                f"{symbol} retains {len(rows) - holdout_evaluation_start} holdout sessions after a "
+                f"{PURGE_SESSIONS}-session embargo. This series is too short for an embargoed "
+                "final holdout; its results must not be presented as out-of-sample."
+            )
         final_run = run_symbol(symbol, rows, parameters=holdout_parameters)
-        final_metrics = _metric_on_window(final_run, holdout_start, len(rows))
+        final_metrics = _metric_on_window(final_run, holdout_evaluation_start, len(rows))
         output["symbols"][symbol] = {
             "partitions": partitions,
             "final_holdout": {
                 "selection_source": "pre-holdout validation partitions only",
                 "selected_parameters": holdout_parameters,
-                "start": rows[holdout_start].timestamp.date().isoformat(),
+                "embargo_sessions": PURGE_SESSIONS,
+                "embargo_start": rows[holdout_start].timestamp.date().isoformat(),
+                "embargo_end": rows[holdout_evaluation_start - 1].timestamp.date().isoformat(),
+                "start": rows[holdout_evaluation_start].timestamp.date().isoformat(),
                 "end": rows[-1].timestamp.date().isoformat(),
                 "metrics": final_metrics,
                 "number_of_trades": final_metrics["number_of_trades"],
             },
             "holdout_start_index": holdout_start,
+            "holdout_evaluation_start_index": holdout_evaluation_start,
             "pre_holdout_end_index": prior_end,
         }
     returns = [

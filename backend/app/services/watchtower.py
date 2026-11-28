@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.services.corporate_action_recovery import (
+    ComparabilityVerdict,
+    CorporateActionCalendar,
+    load_calendar,
+)
 from app.services.forward_paper_validation import (
     MULTI_DATE_SOURCE_CONTAINER,
     _candidate_tables,
@@ -28,7 +33,7 @@ from app.services.watchtower_instrument_master import (
     parse_industry_listing_html,
 )
 
-WATCHTOWER_SCHEMA = "dse_watchtower@0.3.1"
+WATCHTOWER_SCHEMA = "dse_watchtower@0.4.0"
 REPORT_LABELS = {
     "NORMAL",
     "WATCH",
@@ -1068,12 +1073,30 @@ def _window_insufficient(required: int, actual: int) -> Feature:
     )
 
 
-def _price_comparison(value: FeatureScalar, unit: str) -> Feature:
+def _price_comparison(
+    value: FeatureScalar, unit: str, verdict: ComparabilityVerdict | None = None
+) -> Feature:
+    """A feature that compares raw prices across sessions.
+
+    With no calendar supplied, readiness is unchanged from v0.3.x: the comparison is
+    simply unknown, because a raw price gap never proves an action. With a calendar,
+    the calendar decides — and only a window it genuinely covers, with no suspected
+    action inside it, promotes the feature to READY. Everything else keeps
+    COMPARABILITY_UNKNOWN and carries the calendar's own reason, so the report says
+    which of "an action happened", "the window is outside coverage" and "this symbol
+    has no trustworthy coverage" applies.
+    """
+    if verdict is None:
+        return _available(
+            value,
+            unit,
+            readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
+            reason="no_local_corporate_action_comparability_evidence",
+        )
+    if verdict.comparable:
+        return _available(value, unit)
     return _available(
-        value,
-        unit,
-        readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
-        reason="no_local_corporate_action_comparability_evidence",
+        value, unit, readiness=FeatureReadiness.COMPARABILITY_UNKNOWN, reason=verdict.reason
     )
 
 
@@ -1122,6 +1145,25 @@ def _percentage(numerator: Decimal, denominator: Decimal) -> Decimal:
     return numerator / denominator * Decimal(100)
 
 
+def trailing_comparability(
+    current: MarketObservation,
+    prior: Sequence[MarketObservation],
+    calendar: CorporateActionCalendar | None,
+) -> ComparabilityVerdict | None:
+    """Comparability over the full trailing window, resolved in exactly one place.
+
+    Both the trailing features and the per-instrument report block need this answer.
+    Computing the window twice invites the two from drifting apart, so they share it.
+    """
+    if calendar is None:
+        return None
+    eligible = [item for item in prior if item.data_status is DataStatus.USABLE][
+        -TRAILING_WINDOW:
+    ]
+    start = eligible[0].market_date if eligible else current.market_date
+    return calendar.resolve(current.trading_code, start, current.market_date)
+
+
 def calculate_features(
     current: MarketObservation,
     prior: Sequence[MarketObservation],
@@ -1129,6 +1171,7 @@ def calculate_features(
     source_present_sessions: int | None = None,
     total_market_sessions: int | None = None,
     traded_sessions: int | None = None,
+    calendar: CorporateActionCalendar | None = None,
 ) -> dict[str, Feature]:
     market_names = FEATURE_NAMES[:14]
     present_count = (
@@ -1171,15 +1214,35 @@ def calculate_features(
     intraday_range = _percentage(current.high - current.low, current.ycp)
     eligible = [item for item in prior if item.data_status is DataStatus.USABLE]
     eligible = eligible[-TRAILING_WINDOW:]
+    def price_verdict(lookback: int) -> ComparabilityVerdict | None:
+        """Resolve comparability over exactly the window a feature reads.
+
+        Each cross-session feature looks back a different distance, so each gets its
+        own verdict. Using one wide window for all of them would mark a 20-session
+        high unknown because of an action 55 sessions ago, which is needlessly
+        pessimistic; using one narrow window would claim comparability the longer
+        features do not have.
+        """
+        if calendar is None:
+            return None
+        window = eligible[-lookback:] if lookback > 0 else []
+        start = window[0].market_date if window else current.market_date
+        return calendar.resolve(current.trading_code, start, current.market_date)
+
+    # Same-session and previous-close comparisons read one session back.
+    verdict_1 = price_verdict(1)
     return_history = [_percentage(item.close - item.ycp, item.ycp) for item in eligible]
     volume_history = [Decimal(item.volume) for item in eligible]
     trade_history = [Decimal(item.trade_count) for item in eligible]
     value_history = [item.traded_value_mn for item in eligible]
     realized_volatility = trailing_realized_volatility(return_history)
+    verdict_20 = price_verdict(20)
+    verdict_60 = price_verdict(60)
     high_20 = (
         _price_comparison(
             "YES" if current.close > max(item.high for item in eligible[-20:]) else "NO",
             "observation",
+            verdict_20,
         )
         if len(eligible) >= 20
         else _window_insufficient(20, len(eligible))
@@ -1188,6 +1251,7 @@ def calculate_features(
         _price_comparison(
             "YES" if current.close < min(item.low for item in eligible[-20:]) else "NO",
             "observation",
+            verdict_20,
         )
         if len(eligible) >= 20
         else _window_insufficient(20, len(eligible))
@@ -1196,6 +1260,7 @@ def calculate_features(
         _price_comparison(
             "YES" if current.close > max(item.high for item in eligible[-60:]) else "NO",
             "observation",
+            verdict_60,
         )
         if len(eligible) >= 60
         else _window_insufficient(60, len(eligible))
@@ -1204,13 +1269,14 @@ def calculate_features(
         _price_comparison(
             "YES" if current.close < min(item.low for item in eligible[-60:]) else "NO",
             "observation",
+            verdict_60,
         )
         if len(eligible) >= 60
         else _window_insufficient(60, len(eligible))
     )
     features = {
-        "daily_return_pct": _price_comparison(daily_return, "percent"),
-        "opening_gap_pct": _price_comparison(opening_gap, "percent"),
+        "daily_return_pct": _price_comparison(daily_return, "percent", verdict_1),
+        "opening_gap_pct": _price_comparison(opening_gap, "percent", verdict_1),
         "intraday_range_pct": _available(intraday_range, "percent"),
         "volume_multiple": safe_multiple(Decimal(current.volume), volume_history),
         "trade_count_multiple": safe_multiple(Decimal(current.trade_count), trade_history),
@@ -1225,17 +1291,26 @@ def calculate_features(
         "low_60_observation": low_60,
         **frequency_features,
     }
+    verdict_trailing = trailing_comparability(current, prior, calendar)
     for name in (
         "robust_return_z",
         "trailing_realized_volatility_pct",
         "volatility_expansion",
     ):
         feature = features[name]
-        if feature.status is FeatureStatus.AVAILABLE:
+        if feature.status is not FeatureStatus.AVAILABLE:
+            continue
+        if verdict_trailing is None:
             features[name] = replace(
                 feature,
                 readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
                 reason="no_local_corporate_action_comparability_evidence",
+            )
+        elif not verdict_trailing.comparable:
+            features[name] = replace(
+                feature,
+                readiness=FeatureReadiness.COMPARABILITY_UNKNOWN,
+                reason=verdict_trailing.reason,
             )
     return features
 
@@ -1757,6 +1832,7 @@ def build_watchtower_report(
     protected_database_sha256: str | None = None,
     instrument_provenance: Mapping[str, Any] | None = None,
     evidence_vault: EvidenceVault | None = None,
+    calendar: CorporateActionCalendar | None = None,
 ) -> dict[str, Any]:
     if not sessions:
         raise WatchtowerError("Watchtower requires at least one Day End session")
@@ -1780,12 +1856,14 @@ def build_watchtower_report(
             if item.market_date < latest.market_date
         ]
         membership = universe_counts[current.trading_code]
+        comparability = trailing_comparability(current, history, calendar)
         features = calculate_features(
             current,
             history,
             source_present_sessions=membership["source_present_sessions"],
             total_market_sessions=len(ordered_sessions),
             traded_sessions=membership["traded_sessions"],
+            calendar=calendar,
         )
         score, components = attention_score(features)
         metadata = instrument_master.get(
@@ -1841,11 +1919,32 @@ def build_watchtower_report(
                     "total_usable_market_sessions": len(ordered_sessions),
                     "traded_sessions": membership["traded_sessions"],
                 },
-                "corporate_action_comparability": {
-                    "status": FeatureReadiness.COMPARABILITY_UNKNOWN.value,
-                    "raw_prices_adjusted": False,
-                    "reason": "no_complete_local_corporate_action_boundary_contract",
-                },
+                # `raw_prices_adjusted` is False in every branch and must stay that
+                # way: a calendar tells Watchtower whether a comparison is safe, it
+                # never licenses Watchtower to adjust an official raw observation.
+                "corporate_action_comparability": (
+                    {
+                        "status": FeatureReadiness.COMPARABILITY_UNKNOWN.value,
+                        "raw_prices_adjusted": False,
+                        "reason": "no_complete_local_corporate_action_boundary_contract",
+                        "calendar_supplied": False,
+                    }
+                    if comparability is None
+                    else {
+                        "status": (
+                            FeatureReadiness.READY.value
+                            if comparability.comparable
+                            else FeatureReadiness.COMPARABILITY_UNKNOWN.value
+                        ),
+                        "raw_prices_adjusted": False,
+                        "reason": comparability.reason,
+                        "calendar_supplied": True,
+                        "calendar_status": str(comparability.status),
+                        "suspected_actions": [
+                            action.as_dict() for action in comparability.actions
+                        ],
+                    }
+                ),
             }
         )
     records.sort(key=lambda item: str(item["trading_code"]))
@@ -2078,7 +2177,19 @@ def build_watchtower_report(
             "raw_unadjusted_prices": True,
             "adjustment_factors_created": False,
             "gap_used_to_infer_action": False,
-            "statement": "Cross-session raw-price comparisons remain limited until time-valid official local corporate-action evidence establishes comparability.",
+            "statement": (
+                "Cross-session raw-price comparisons remain limited until time-valid"
+                " official local corporate-action evidence establishes comparability."
+            ),
+            # A supplied calendar resolves comparability only inside the sessions it
+            # actually covers. Its coverage window is reported so a reader can see
+            # which observations it could not reach, rather than assuming it reached
+            # all of them.
+            "calendar_supplied": calendar is not None,
+            "calendar_coverage": (
+                None if calendar is None else calendar.coverage_summary()
+            ),
+            "calendar_candidates_are_suspected_only": calendar is not None,
         },
         "instrument_master_provenance": {
             "schema": provenance.get("schema"),
@@ -2359,7 +2470,13 @@ def run_watchtower(
     instrument_provenance_path: Path | None = None,
     market_evidence_directory: Path | None = None,
     repository_root: Path | None = None,
+    corporate_action_calendar_path: Path | None = None,
 ) -> dict[str, Any]:
+    # Opt-in. With no calendar path, every comparability answer is exactly what
+    # v0.3.x produced, so supplying one is the only way behaviour changes.
+    calendar = (
+        None if corporate_action_calendar_path is None else load_calendar(corporate_action_calendar_path)
+    )
     database_hash_before = (
         _sha256_file(protected_database_path)
         if protected_database_path is not None and protected_database_path.is_file()
@@ -2398,6 +2515,7 @@ def run_watchtower(
         protected_database_sha256=database_hash_before,
         instrument_provenance=instrument_provenance,
         evidence_vault=vault,
+        calendar=calendar,
     )
     database_hash_after_scan = (
         _sha256_file(protected_database_path)

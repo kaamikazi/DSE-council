@@ -50,6 +50,11 @@ PRIMARY_PARAMETERS: dict[str, Any] = {
     "fee_percent": str(BASELINE_FEE_PERCENT),
     "slippage_percent": str(BASELINE_SLIPPAGE_PERCENT),
     "execution": "next_common_source_present_open",
+    # NOTE: this label is historically inaccurate - membership is never evaluated per
+    # rebalance date and the universe is survivor-selected. It is preserved verbatim
+    # because PRIMARY_PARAMETERS is this strategy identity's hash input: changing it
+    # would redefine defensive_low_volatility@0.1.0 and orphan every existing run in
+    # reports/. The accurate statement lives in the eligibility_contract output below.
     "universe_membership": "active_registry_and_source_present_at_signal_and_execution",
 }
 
@@ -404,7 +409,12 @@ def build_research_bundle(
         },
         "eligibility_contract": {
             "full_lookback_required": True,
-            "active_dated_universe_membership": True,
+            # Previously asserted True. No listing/delisting or index-membership
+            # source exists for this universe, and every symbol in the research
+            # datasets spans the identical full window, so membership is NOT
+            # evaluated per rebalance date. The universe is survivor-selected.
+            "active_dated_universe_membership": False,
+            "universe_membership_basis": "fixed_survivor_universe_no_listing_delisting_data",
             "adjusted_data_required": True,
             "held_or_conflicting_observations_allowed": False,
             "forward_fill": False,

@@ -1,0 +1,88 @@
+# Module status
+
+Generated from the import graph, not hand-maintained.
+Regenerate with `python scripts/module_status.py`.
+
+## Live (15 modules, 13,115 lines)
+
+Reachable from the research entry points (`minimal_v1`, `watchtower`, the four
+strategy engines, `forward_paper_validation`). This is the project.
+
+- `absolute_momentum_filter` (452 lines)
+- `audit` (245 lines)
+- `cross_sectional_momentum` (1,057 lines)
+- `defensive_low_volatility` (481 lines)
+- `expanded_strategy_validation` (1,108 lines)
+- `five_symbol_robustness` (465 lines)
+- `forward_paper_validation` (2,360 lines)
+- `historical_strategy_research` (894 lines)
+- `minimal_v1` (638 lines)
+- `paper_sessions` (164 lines)
+- `research_governance` (620 lines)
+- `risk_control_attribution` (1,083 lines)
+- `strategy_research_archival` (357 lines)
+- `watchtower` (2,437 lines)
+- `watchtower_instrument_master` (754 lines)
+
+## Legacy (55 modules, 20,681 lines)
+
+Not reachable from any research entry point. Retained for historical evidence
+compatibility and still imported by tests, scripts and the API routes, so these
+files are not dead in the linker sense - they are dead in the *product* sense.
+Do not build on them.
+
+- `attested_imports` (312 lines)
+- `authoritative_evidence` (962 lines)
+- `backups` (40 lines)
+- `campaign_analytics` (83 lines)
+- `campaign_simulation` (325 lines)
+- `campaigns` (879 lines)
+- `canonical_research_candidate` (1,166 lines)
+- `collection` (113 lines)
+- `data_quality` (300 lines)
+- `data_validation` (60 lines)
+- `database_migration` (277 lines)
+- `disaster_recovery` (131 lines)
+- `distributed_simulation` (349 lines)
+- `events` (182 lines)
+- `evidence` (81 lines)
+- `evidence_review` (155 lines)
+- `evidence_workspace` (1,318 lines)
+- `expanded_research_universe` (708 lines)
+- `external_scheduler` (94 lines)
+- `final_batch_review` (572 lines)
+- `governance` (342 lines)
+- `governed_research_data` (884 lines)
+- `imported_session` (200 lines)
+- `incidents` (134 lines)
+- `infrastructure_doctor` (320 lines)
+- `infrastructure_incidents` (122 lines)
+- `market_calendar` (64 lines)
+- `memory_preflight` (91 lines)
+- `migration_preflight` (34 lines)
+- `observability` (139 lines)
+- `operational_provenance_audit` (571 lines)
+- `orders` (297 lines)
+- `pilot_conflict_methodology` (1,180 lines)
+- `pilot_research_extension` (1,187 lines)
+- `portfolio` (131 lines)
+- `portfolio_imports` (216 lines)
+- `provider_diagnostics` (81 lines)
+- `public_source_collection` (684 lines)
+- `qualification` (182 lines)
+- `readiness` (79 lines)
+- `real_market_operations` (398 lines)
+- `recovery` (120 lines)
+- `recovery_bundle` (324 lines)
+- `report_provenance` (177 lines)
+- `research_strategy_registration` (406 lines)
+- `research_subset_activation` (461 lines)
+- `risk_validation` (165 lines)
+- `runtime_observation` (261 lines)
+- `scheduler` (367 lines)
+- `shadow_portfolio` (68 lines)
+- `signals` (70 lines)
+- `target_research_review` (698 lines)
+- `target_subset_approval` (853 lines)
+- `target_symbol_human_review` (931 lines)
+- `task_queue` (337 lines)

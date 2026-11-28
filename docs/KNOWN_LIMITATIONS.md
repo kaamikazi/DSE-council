@@ -1,5 +1,27 @@
 # Known Limitations
 
+## Out-of-sample validation — 2026-11-23
+
+- The four headline portfolio strategies are **not walk-forward tested and cannot be**:
+  their parameters are pre-declared, so no step refits anything. Their segmented results
+  support only the weaker claim that one fixed configuration did not depend on a single
+  favourable period. Segments are purged by one rebalance interval (three months); the
+  output no longer calls itself walk-forward or reports training windows for a step that
+  trains nothing.
+- The moving-average research surface does select from `PARAMETER_GRID` and now runs a
+  genuine purged walk-forward: a 75-session purge between each training block and the
+  window that scores it, plus an equal embargo before the final holdout. Series too short
+  to support the purge raise instead of reporting a contaminated result as out-of-sample.
+- **Combinatorial Purged CV is not implemented.** Walk-forward is the weaker out-of-sample
+  scheme by the published comparisons, so a CPCV robustness check is still owed before any
+  selection result here is presented as robust.
+- **Parameter sensitivity remains in-sample.** It runs each grid pair over the full series,
+  so it describes the shape of the grid, not out-of-sample stability.
+- Re-freezing the three strategy code hashes for this change left every parameter hash
+  unchanged, which is the evidence that the edit touched evaluation reporting only and
+  redefined no published strategy identity. Reported segment returns do change, because
+  purged sessions are no longer scored.
+
 ## Milestone 11 governed research data
 
 - No external DSE, DSEX, broker, or licensed-vendor file was supplied or downloaded; verification uses deterministic fixtures only.

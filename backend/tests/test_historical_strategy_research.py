@@ -19,6 +19,7 @@ from app.schemas.market import HistoricalBar, TimestampProvenance
 from app.services.audit import append_audit, verify_audit_chain
 from app.services.historical_strategy_research import (
     PARAMETER_GRID,
+    PURGE_SESSIONS,
     REGISTERED_PARAMETERS,
     benchmark_analysis,
     corporate_action_analysis,
@@ -62,14 +63,34 @@ def test_timing_is_close_signal_then_next_open() -> None:
 
 
 def test_walk_forward_is_chronological_and_holdout_untouched() -> None:
-    bars = {symbol: _bars(symbol) for symbol in ("GP", "ACI", "BRACBANK")}
+    # Long enough to survive the purge on every partition; a shorter series must
+    # fail closed instead, which the next test pins.
+    bars = {symbol: _bars(symbol, 900) for symbol in ("GP", "ACI", "BRACBANK")}
     result = walk_forward_analysis(bars)
     assert result["final_holdout_untouched_during_tuning"] is True
+    assert result["purge_sessions"] == PURGE_SESSIONS
+    assert result["embargo_applied_before_final_holdout"] is True
     for symbol in bars:
         item = result["symbols"][symbol]
         for partition in item["partitions"]:
-            assert partition["training_end"] < partition["validation_start"]
+            # A purge gap sits between selection and scoring, so these are no
+            # longer adjacent sessions.
+            assert partition["training_end"] < partition["purge_start"]
+            assert partition["purge_start"] <= partition["purge_end"]
+            assert partition["purge_end"] < partition["validation_start"]
+            assert partition["purge_sessions"] == PURGE_SESSIONS
         assert item["pre_holdout_end_index"] == item["holdout_start_index"]
+        # The final holdout is scored only after the embargo has elapsed.
+        assert (
+            item["holdout_evaluation_start_index"] - item["holdout_start_index"] == PURGE_SESSIONS
+        )
+        assert item["final_holdout"]["embargo_end"] < item["final_holdout"]["start"]
+
+
+def test_walk_forward_fails_closed_when_series_too_short_to_purge() -> None:
+    bars = {symbol: _bars(symbol, 180) for symbol in ("GP", "ACI", "BRACBANK")}
+    with pytest.raises(ValueError, match="too short for purged walk-forward selection"):
+        walk_forward_analysis(bars)
 
 
 def test_parameter_grid_is_bounded_and_registered_pair_is_unchanged() -> None:

@@ -3,7 +3,7 @@
 > **Canonical operator interface.** Use this CLI for current research status, discovery,
 > historical-run review, and archived-result reproduction. Legacy operator CLIs, wrappers, and
 > milestone runners are deprecated for direct use; their retention status is recorded in
-> [LEGACY_SURFACE_INVENTORY.md](LEGACY_SURFACE_INVENTORY.md).
+> [MODULE_STATUS.md](MODULE_STATUS.md).
 
 ## Purpose and boundary
 

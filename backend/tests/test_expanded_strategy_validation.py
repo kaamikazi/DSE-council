@@ -101,23 +101,46 @@ def test_frozen_hashes_and_25_symbol_identity_are_unchanged() -> None:
     assert (
         parameter_set_hash() == "51d34977e7e67cb3045ec624e7e0f6474fb24390f6427fa1d0f307e4ee7df13e"
     )
+    # Re-frozen 2026-09-26. The two code hashes below changed because
+    # defensive_low_volatility.py and absolute_momentum_filter.py were edited to stop
+    # declaring 'active_dated_universe_membership': True, a claim neither engine ever
+    # checked. Parameter hashes are deliberately UNCHANGED: PRIMARY_PARAMETERS is a
+    # strategy identity's hash input, so correcting a label there would redefine an
+    # already-published identity.
+    #
+    # These hashes read file bytes, so they only reproduce under the LF end-of-line
+    # policy pinned in .gitattributes. Without it, core.autocrlf rewrites the bytes on
+    # checkout and every hash here fails on Windows while passing on Linux.
+    #
+    # Re-frozen 2026-11-23. ALL THREE code hashes changed because
+    # cross_sectional_momentum.py was edited: walk_forward_analysis() now purges a
+    # rebalance interval between adjacent evaluation segments, and no longer emits
+    # 'training_start'/'training_end' keys or a method label calling itself
+    # walk-forward, because that function trains nothing. defensive_low_volatility and
+    # absolute_momentum_filter hash the shared engine's bytes into their own code
+    # hashes, so one edit moves all three.
+    #
+    # Parameter hashes are again deliberately UNCHANGED, and this is the check that
+    # proves the edit was confined to evaluation reporting: no PRIMARY_PARAMETERS value
+    # moved, so no published strategy identity was redefined. The reported segment
+    # returns DO change, because purged sessions are no longer scored.
     expected = {
         "cross_sectional_momentum@0.1.0": (
             validation.momentum_code_hash(ROOT),
             validation.momentum_parameter_hash(),
-            "9d257fa8e495c2a22c567f7c546137c90f546cceb1f8eaf06430f8d677fd18f1",
+            "a137866d91fe7b5da7afd66cf81f4d729e0bf0afbe49a0b81130bb9729deb1b1",
             "192ee7b59e2882cf23c784b90528ae0de16d6736e833738372dbc79d4105c2c9",
         ),
         "defensive_low_volatility@0.1.0": (
             validation.defensive_code_hash(ROOT),
             validation.defensive_parameter_hash(),
-            "9c692880cecec0b5135404acd43d89678e167add395f8cb92678d5f63e68b346",
+            "ed998fa9c2a22a9838cd3e60ffbbbd537aa3c103a492bb2d3809f0ef0d8e48aa",
             "b44a64cadb4b3522a9724b52bf701137db223ccb3ee492c5c15e4cc2e8070bd0",
         ),
         "absolute_momentum_filter@0.1.0": (
             validation.absolute_code_hash(ROOT),
             validation.absolute_parameter_hash(),
-            "69ae36ca9665af4d87b32ccc998545ce6662f7b177164ece2f64bc4696830034",
+            "a1cfa151b16c382bca0d99815ba430e9bfe8cad3f2da6c0688d30170cd496f86",
             "4ee64d3da4b492a8292c5fabacf8b6118f6bc3a45ac2212af5e1d7452da4f3c8",
         ),
     }

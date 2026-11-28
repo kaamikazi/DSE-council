@@ -1,0 +1,18 @@
+# Content hashing in this repository reads file bytes directly
+# (see code_hash() in the strategy engines and sha256_file() in
+# historical_strategy_research.py). Without an explicit end-of-line
+# policy, core.autocrlf rewrites those bytes on checkout, so the same
+# commit hashes differently on Windows than on Linux and the frozen
+# strategy-identity hashes stop reproducing.
+#
+# Pin everything textual to LF so content hashes are platform-stable.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.zip binary
+*.db binary
+*.bundle binary

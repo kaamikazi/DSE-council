@@ -386,7 +386,12 @@ def build_research_bundle(
         },
         "eligibility_contract": {
             "complete_lookback_required": True,
-            "active_dated_universe_membership": True,
+            # Previously asserted True. No listing/delisting or index-membership
+            # source exists for this universe, and every symbol in the research
+            # datasets spans the identical full window, so membership is NOT
+            # evaluated per rebalance date. The universe is survivor-selected.
+            "active_dated_universe_membership": False,
+            "universe_membership_basis": "fixed_survivor_universe_no_listing_delisting_data",
             "adjusted_data_and_complete_lineage_required": True,
             "held_or_conflicting_observations_allowed": False,
             "forward_fill": False,
