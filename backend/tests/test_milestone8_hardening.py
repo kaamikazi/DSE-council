@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.core.database import Base
+from app.core.database import Base, engine
 from app.data.adapters.certification import certify_adapter, provider_may_activate
 from app.data.providers.fake_certified import FakeCertifiedFeedAdapter
 from app.models import (
@@ -29,6 +29,19 @@ from app.services.qualification import calculate_qualification
 from app.services.recovery_bundle import create_recovery_bundle, verify_recovery_bundle
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def configured_database_path() -> Path:
+    """The per-process test database that conftest configures and populates.
+
+    NOT `backend/tests/test.db`. The test database was moved to a per-PID file in the
+    temp directory, and `test_per_process_test_database_is_not_repository_shared`
+    asserts the configured URL is no longer the repository-shared path. The relic file
+    left behind at backend/tests/test.db is gitignored, is populated by no fixture and
+    contains no tables, so bundling it restored an empty database and
+    `verify_recovery_bundle` failed with "no such table: audit_chains".
+    """
+    return Path(str(engine.url.database))
 
 
 def test_legacy_audit_writes_have_monotonic_ordering(db: Session) -> None:
@@ -203,7 +216,7 @@ def test_clean_machine_bundle_excludes_secrets_and_restores(db: Session, tmp_pat
     bundle = tmp_path / "recovery.zip"
     result = create_recovery_bundle(
         ROOT,
-        Path(__file__).parent / "test.db",
+        configured_database_path(),
         bundle,
         evidence_roots=(),
     )
@@ -221,7 +234,7 @@ def test_clean_machine_bundle_excludes_secrets_and_restores(db: Session, tmp_pat
 def test_modified_recovery_manifest_payload_fails_closed(db: Session, tmp_path: Path) -> None:
     del db
     bundle = tmp_path / "recovery.zip"
-    create_recovery_bundle(ROOT, Path(__file__).parent / "test.db", bundle)
+    create_recovery_bundle(ROOT, configured_database_path(), bundle)
     extracted = tmp_path / "tampered"
     with zipfile.ZipFile(bundle) as archive:
         archive.extractall(extracted)
