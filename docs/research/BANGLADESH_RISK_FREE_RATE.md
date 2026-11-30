@@ -16,28 +16,52 @@ still in place. See §6 for why that decision is yours, not mine.
 
 ## 1. The headline: the placeholder is wrong in both directions
 
-| Year | Call money, annual average | 364-day T-bill, annual mean of monthly |
-|---|---|---|
-| 2013 | 7.78% | — |
-| 2014 | 7.14% | — |
-| 2015 | 4.63% | — |
-| 2016 | 3.67% | — |
-| 2017 | 3.77% | — |
-| 2018 | 3.67% | — |
-| 2019 | 4.43% | — |
-| 2020 | 4.01% | — |
-| 2021 | **2.10%** | ~1.2% (unverified, CEIC) |
-| 2022 | 4.65% | — |
-| 2023 | 6.68% | **9.12%** (Jun–Dec) |
-| 2024 | **9.24%** | **11.81%** |
-| 2025 | — | **10.80%** |
-| 2026 | — | **10.23%** (Jan–Jun) |
+| Year | Call money (BB) | **Deposit rate / FDR (WDI)** | 364-day T-bill (BB) |
+|---|---|---|---|
+| 2012 | 12.82% | 10.22% | — |
+| 2013 | 7.78% | **11.72%** | — |
+| 2014 | 7.14% | 9.80% | — |
+| 2015 | 4.63% | 8.24% | — |
+| 2016 | 3.67% | 6.20% | — |
+| 2017 | 3.77% | 5.61% | — |
+| 2018 | 3.67% | 6.66% | — |
+| 2019 | 4.43% | 6.78% | — |
+| 2020 | 4.01% | 6.07% | — |
+| 2021 | **2.10%** | **5.04%** | ~1.2% (unverified) |
+| 2022 | 4.65% | 5.56% | — |
+| 2023 | 6.68% | 6.52% | **9.12%** (Jun–Dec) |
+| 2024 | **9.24%** | 8.52% | **11.81%** |
+| 2025 | — | 9.35% | **10.80%** |
+| 2026 | — | — | **10.23%** (Jan–Jun) |
 
-Mean call money 2013–2024: **5.15%**. Mean 364-day T-bill June 2023 – June 2026: **10.72%**,
-range 7.90% to 12.01%.
+Means across 2013–2024: call money **5.15%**, deposit rate **7.23%**. The 364-day bill averaged
+**10.72%** from June 2023 to June 2026.
 
-A flat 8% is therefore roughly **4 points too high in 2016–2021** and, against the 364-day
-bill, roughly **3 to 4 points too low from 2024 onward**.
+### The placeholder is defensible as an average and wrong as a constant
+
+**8.00% is close to the mean retail deposit rate over the backtest window (7.23%).** That is
+worth saying plainly, because it means the existing figures are not grossly misstated on
+average. But the deposit rate ranged from **5.04% to 11.72%** — a factor of 2.3 — and a single
+constant cannot represent that.
+
+The consequence is specific and testable. `README.md` reports the best strategy breaking even
+at **7.13%**. Against the contemporaneous deposit rate:
+
+| Verdict | Years |
+|---|---|
+| **Strategy ahead** | 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023 — **8 years** |
+| **Deposit ahead** | 2013, 2014, 2015, 2024, 2025 — **5 years** |
+
+So the honest answer to "did these strategies beat the risk-free alternative?" is **yes through
+the 2016–2023 low-rate stretch, and no at both ends of the sample.** A flat 8% reports a
+uniform "no" and hides the structure entirely.
+
+**And for the Phase 1 holdout it is too low.** Across 2024-02 → 2026-01 — the untouched
+evaluation window in `DSE_DISTILLATION_VALIDATION_PROTOCOL.md` — the 364-day bill averaged
+**11.26%** and never fell below 9.55%. The best cross-sectional strategy in
+`DSE_DISTILLATION_PHASE1_RESULTS.md` nets 1.27% at the control policy and 5.27% at the best of
+six pre-declared turnover policies. Against a real contemporaneous risk-free rate the gap is
+roughly twice what the 8% placeholder implies, in the exact period held out for evaluation.
 
 **The sharpest consequence is for the Phase 1 holdout period.** Across 2024-02 → 2026-01 —
 the untouched evaluation window in `DSE_DISTILLATION_VALIDATION_PROTOCOL.md` — the 364-day
@@ -77,8 +101,27 @@ row.**
 | Scheduled-bank deposit rate | Aug 2026, Oct 2025 | Verified directly |
 | T-bill 364-day, 2021 | Single point, ~1.2% | **Unverified** (CEIC, quoted in a search summary) |
 
-24 of the 25 rows in the annual CSV are now `verified_directly`. The only remaining unverified
-figure is the 2021 point.
+| **Deposit and lending rate, annual** | **2012–2025, complete** | `verified_directly_secondary_source` — World Bank WDI API |
+
+The annual CSV now carries 53 rows under three provenance labels:
+
+| Label | Meaning | Count |
+|---|---|---|
+| `verified_directly` | Read from a Bangladesh Bank page or file by me | 24 |
+| `verified_directly_secondary_source` | Read from the World Bank WDI API by me. WDI derives these from IMF IFS, so Bangladesh Bank is the ultimate but not the immediate source | 28 |
+| `from_search_summary_UNVERIFIED` | Appeared in a search summary; underlying page never opened | 1 |
+
+### A definitional gap between the two deposit-rate sources
+
+World Bank WDI puts the 2024 deposit rate at **8.52%**. Bangladesh Bank's own
+*Scheduled Banks Weighted Average Interest Rate — Deposits* runs **6.1–6.4%** through 2025–26.
+Both are "the deposit rate" and they differ by roughly two points.
+
+The likely reason is definitional: WDI/IFS reports a representative term-deposit rate, while
+Bangladesh Bank's figure is a weighted average across all deposit types, including
+low-yielding savings and current accounts. For a thesis the WDI series is the better proxy for
+*the alternative a saver actually chooses* — nobody holds a current account instead of
+equities — but **say which one you used and why**, because the two give different answers.
 
 ### The monthly series, and how it was cross-checked
 
@@ -150,9 +193,20 @@ sourced. Five routes were tried; the fifth worked for the recent era:
    was downloaded and checked to confirm that: its only mention of treasury bills is in the
    glossary.)
 
-So closing 2013 – mid-2023 would need a source outside bb.org.bd — most likely a CEIC or
-IMF IFS subscription, or your university library — or manual collection from the ~500
-individual auction press releases. `pypdf` was installed at its `requirements/runtime.in`
+6. **IMF IFS API** — dead at both known endpoints. The legacy
+   `dataservices.imf.org/REST/SDMX_JSON.svc/CompactData/IFS/M.BD.FITB_PA` returns an empty
+   body, and `api.imf.org/external/sdmx/2.1/data/IFS/...` returns
+   `404 No such dataflow found: Dataflow=all:IFS(latest)`. IFS has moved; reaching the
+   Treasury-bill-rate series now needs the current data.imf.org portal or a subscription.
+7. **World Bank WDI API** — **this worked**, and produced the complete 2012–2025 deposit and
+   lending rate series above. It has no Treasury-bill indicator, so it fills the gap with the
+   FDR proxy rather than with the bill itself.
+
+So the **364-day bill before June 2023** remains unsourced. Closing it needs CEIC, the current
+IMF data portal, your university library, or manual collection from the ~500 individual auction
+press releases. Given that the deposit rate is now complete for the whole window and is
+arguably the more relevant benchmark for a retail DSE investor, chasing the pre-2023 bill is
+low value. `pypdf` was installed at its `requirements/runtime.in`
 pin (6.10.0) to read the PDFs; it was already a declared runtime dependency and simply absent
 from the virtualenv, so nothing new was added to the dependency set.
 
@@ -187,21 +241,21 @@ than in a constant.
 |---|---|---|---|
 | **Call money** | 2.1–9.2%, mean 5.15% | Official, complete, genuinely short-term, time-varying | **Interbank.** A retail investor cannot earn it. Using it flatters every strategy, badly so in 2016–2021 |
 | **364-day T-bill** | 7.90–12.01% over Jun 2023 – Jun 2026, mean 10.72% | The standard academic risk-free; `README.md` already names it; **now a verified monthly series for the recent era, including the whole Phase 1 holdout** | Starts only in June 2023, so it cannot cover a 2013-start backtest on its own |
-| **Scheduled-bank deposit rate / FDR** | ~6.1–6.4% recently | **The actual alternative** available to the investor the thesis is about | Only sparse recent coverage on the public pages; would need the same PDF route |
+| **Deposit rate / FDR** | **5.04–11.72%, complete 2012–2025, mean 7.23%** | **The actual alternative** available to the investor the thesis is about, and the only series covering the whole backtest window | Comes via World Bank WDI rather than Bangladesh Bank directly, and disagrees with BB's own weighted-average deposit rate by ~2 points on definition |
 
-My reading: the honest framing is the one `README.md` already uses, now with real numbers
-behind it. **Lead with `breakeven_risk_free_percent`**, which needs no assumption at all, and
-use the sourced series as the comparison:
+My reading: **use the deposit rate as the primary benchmark and keep
+`breakeven_risk_free_percent` as the headline**, since it needs no assumption at all. The
+sourced series then does the work:
 
-> The five strategies break even at 3.84–7.13%. The interbank call-money rate averaged 5.15%
-> across 2013–2024 and ranged from 2.10% to 9.24%. The 364-day Treasury bill averaged 10.72%
-> from June 2023 to June 2026 and 11.26% across the 2024-02 → 2026-01 holdout window, never
-> dipping below 9.55%.
+> The five strategies break even at 3.84–7.13%. The retail deposit rate averaged 7.23% across
+> 2013–2024 but ranged from 5.04% to 11.72%; the best strategy's 7.13% breakeven beat it in 8
+> of 13 years, losing in 2013–2015 and again in 2024–2025. The interbank call-money rate
+> averaged 5.15%. The 364-day Treasury bill averaged 10.72% from June 2023 to June 2026 and
+> 11.26% across the 2024-02 → 2026-01 holdout window, never dipping below 9.55%.
 
-That is defensible from primary sources, it needs no single flat number, and it makes the
-era-dependence explicit rather than hiding it inside an assumption. For the period a 2013-start
-backtest covers, say plainly that no 364-day series could be sourced before June 2023 and use
-call money as the documented lower bound.
+That is sourced, it needs no single flat number, and it makes the era-dependence explicit
+instead of hiding it inside an assumption — which is the substantive improvement over the
+placeholder, more than any change in the average level.
 
 ---
 
