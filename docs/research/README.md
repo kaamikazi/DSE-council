@@ -72,6 +72,7 @@ The holdout, 2024-02-01 → 2026-01-22, is untouched (`holdout_evaluations: 0`).
 | [DSE_DISTILLATION_EXPERIMENT_MATRIX.md](DSE_DISTILLATION_EXPERIMENT_MATRIX.md) | The 7-cell matrix, three gates, phased roadmap, 20 ablations |
 | [DSE_DISTILLATION_VALIDATION_PROTOCOL.md](DSE_DISTILLATION_VALIDATION_PROTOCOL.md) | 18-channel leakage audit, split design, out-of-fold teacher scheme, multiple-testing control, pre-registration checklist |
 | [DSE_DISTILLATION_PAPER_LIST.md](DSE_DISTILLATION_PAPER_LIST.md) | Verified literature, what the field does *not* contain, and corrections to the assignment brief |
+| [BANGLADESH_RISK_FREE_RATE.md](BANGLADESH_RISK_FREE_RATE.md) | What could and could not be sourced for the risk-free rate that every Sharpe in this repository depends on. Data in `data/reference/bangladesh_risk_free_rates.csv`, with per-observation provenance |
 | [diagnostics/](diagnostics/) | Ten read-only scripts reproducing every number in the audit |
 
 ## Reproducing
