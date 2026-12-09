@@ -715,7 +715,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if cl.get("mean_minus_sd_pct") is not None:
         lines.append(
             f"Seed mean **{cl['seed_mean_pct']:.2f}%** (margin "
-            f"**{cl['seed_mean_margin_pp']:.2f} pp**); mean − 1 sd = "
+            f"**{cl['seed_mean_margin_pp']:.2f} pp**); mean - 1 sd = "
             f"**{cl['mean_minus_sd_pct']:.2f}%**."
         )
     lines.append("")
@@ -759,6 +759,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--summary-out", default="seed_variance_summary.json")
     parser.add_argument("--table-out", default="seed_variance_table.md")
     args = parser.parse_args(argv)
+
+    # The summary and table are written to disk before anything is printed, but a Windows
+    # console defaults to cp1252 and cannot encode every character the table may carry, so
+    # an unencodable character would abort a finished aggregate with a traceback and a
+    # non-zero exit. Degrade the console output instead; the files on disk stay UTF-8.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError, ValueError):
+        pass
 
     frozen_dir = Path(args.report_dir)
     seed_dir = Path(args.seed_dir) if args.seed_dir is not None else (frozen_dir / "seed_variance")

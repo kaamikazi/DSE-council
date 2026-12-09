@@ -2104,3 +2104,534 @@ def test_eval_harness_render_only_report_dir_isolated_from_real_dir(
     assert (frozen_copy / "benchmark_summary.md").is_file()
     for name, expected_sha in real_digests.items():
         assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha
+
+
+def test_notebook_aggregator_manifest_contract_and_step_arithmetic() -> None:
+    """Task 1: statically parse the Colab seed-variance notebook (.ipynb) via AST (no exec of
+    unsloth/torch cells) and verify:
+      1. Every manifest key path read by `seed_variance` R8/R9 is written in the notebook's
+         `manifest = {...}` dict literal inside `train_one_seed`.
+      2. The notebook's `FROZEN` config and `_expected_steps(rows)` step arithmetic agree with
+         `seed_variance.ACCEPTED_ROWS_TO_STEPS` ({213: 81, 223: 84} at 2 x 4 x 3).
+    """
+    import ast
+
+    from app.research.llm_distillation import seed_variance as sv
+    from app.research.llm_distillation.corpus_builder import REPO_ROOT as REAL_REPO_ROOT
+
+    nb_path = (
+        REAL_REPO_ROOT / "notebooks" / "DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb"
+    )
+    assert nb_path.is_file(), f"Missing notebook at {nb_path}"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    # Parse all pure-Python code cells via AST (skip Colab magic cells such as %pip).
+    parsed_cells: list[tuple[int, ast.Module]] = []
+    for idx, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        src = "".join(cell.get("source", []))
+        try:
+            tree = ast.parse(src)
+        except SyntaxError:
+            continue
+        parsed_cells.append((idx, tree))
+
+    # 1. Locate FROZEN config, EXPECTED_SPLIT_ROWS, EXPECTED_DROPPED_TRAIN, and _expected_steps.
+    frozen_cfg: dict[str, Any] | None = None
+    expected_split_rows: dict[str, int] | None = None
+    expected_dropped_train: int | None = None
+    expected_steps_fn_node: ast.FunctionDef | None = None
+
+    for _, tree in parsed_cells:
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name == "FROZEN" and isinstance(node.value, ast.Call):
+                    assert isinstance(node.value.func, ast.Name) and node.value.func.id == "dict"
+                    frozen_cfg = {
+                        kw.arg: ast.literal_eval(kw.value)
+                        for kw in node.value.keywords
+                        if kw.arg is not None
+                    }
+                elif name == "EXPECTED_SPLIT_ROWS":
+                    expected_split_rows = ast.literal_eval(node.value)
+                elif name == "EXPECTED_DROPPED_TRAIN":
+                    expected_dropped_train = ast.literal_eval(node.value)
+            elif isinstance(node, ast.FunctionDef) and node.name == "_expected_steps":
+                expected_steps_fn_node = node
+
+    assert frozen_cfg is not None, "Could not locate FROZEN dict in notebook"
+    assert expected_split_rows is not None, "Could not locate EXPECTED_SPLIT_ROWS in notebook"
+    assert expected_dropped_train is not None, "Could not locate EXPECTED_DROPPED_TRAIN in notebook"
+    assert expected_steps_fn_node is not None, "Could not locate _expected_steps() in notebook"
+
+    assert frozen_cfg["per_device_train_batch_size"] == 2
+    assert frozen_cfg["gradient_accumulation_steps"] == 4
+    assert frozen_cfg["num_train_epochs"] == 3
+    assert frozen_cfg["packing"] is False
+    assert expected_split_rows["train.jsonl"] == 223
+    assert expected_dropped_train == 10
+
+    # Verify _expected_steps AST structure uses ceil and frozen batch/grad-accum/epochs, then
+    # evaluate ONLY that pure-math function AST (zero unsloth/torch imports).
+    step_fn_calls = [
+        n.func.attr
+        for n in ast.walk(expected_steps_fn_node)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+    ]
+    assert "ceil" in step_fn_calls
+    fn_mod = ast.Module(body=[expected_steps_fn_node], type_ignores=[])
+    ast.fix_missing_locations(fn_mod)
+    ns: dict[str, Any] = {"FROZEN": frozen_cfg}
+    exec(compile(fn_mod, "<notebook:_expected_steps>", "exec"), ns)
+    nb_expected_steps = ns["_expected_steps"]
+
+    n_train = expected_split_rows["train.jsonl"]
+    nb_rows_to_steps = {
+        n_train: nb_expected_steps(n_train),
+        n_train - expected_dropped_train: nb_expected_steps(n_train - expected_dropped_train),
+    }
+    assert nb_rows_to_steps == {223: 84, 213: 81}
+    assert nb_rows_to_steps == sv.ACCEPTED_ROWS_TO_STEPS
+
+    # 2. Locate `manifest = { ... }` inside `train_one_seed` and extract all nested string key paths.
+    manifest_dict_node: ast.Dict | None = None
+    train_fn_node: ast.FunctionDef | None = None
+    for _, tree in parsed_cells:
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "train_one_seed":
+                train_fn_node = node
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Assign)
+                        and len(sub.targets) == 1
+                        and isinstance(sub.targets[0], ast.Name)
+                        and sub.targets[0].id == "manifest"
+                        and isinstance(sub.value, ast.Dict)
+                    ):
+                        manifest_dict_node = sub.value
+
+    assert train_fn_node is not None, "Could not locate train_one_seed() in notebook"
+    assert manifest_dict_node is not None, "Could not locate `manifest = {...}` dict literal in train_one_seed()"
+
+    def _collect_dict_paths(dnode: ast.Dict, prefix: str = "") -> set[str]:
+        paths: set[str] = set()
+        for k_node, v_node in zip(dnode.keys, dnode.values):
+            if isinstance(k_node, ast.Constant) and isinstance(k_node.value, str):
+                full = f"{prefix}.{k_node.value}" if prefix else k_node.value
+                paths.add(full)
+                if isinstance(v_node, ast.Dict):
+                    paths.update(_collect_dict_paths(v_node, full))
+        return paths
+
+    written_paths = _collect_dict_paths(manifest_dict_node)
+    required_by_aggregator = {
+        "effective_config.config_drift",
+        "effective_config.total_optimizer_steps",
+        "effective_config.packing",
+        "rows.train_used_by_trainer",
+        "hardware.gpu",
+        "hardware.dtype",
+    }
+    missing = required_by_aggregator - written_paths
+    assert not missing, f"Notebook manifest dict is missing key path(s) read by seed_variance: {sorted(missing)}"
+
+    # Confirm train_one_seed also writes to `seed_{seed}/manifest.json` (matching MANIFEST_DIR_RE).
+    str_constants = {
+        n.value
+        for n in ast.walk(train_fn_node)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
+    assert "manifest.json" in str_constants
+    assert "seed_" in str_constants
+
+
+def test_seed_variance_e2e_workflow_chain_and_failure_variants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Task 2: end-to-end integration test of the documented §5.3 workflow:
+      1. Score 5 synthetically perturbed seeds through real `eval_harness.main(--report-dir ...)`
+         into a quarantine directory (monkeypatching only `_query_ollama` and `REPO_ROOT`,
+         reusing `_setup_fake_repo_with_frozen_copy` and `_make_fake_ollama_query`).
+      2. Write 5 notebook-exact `seed_<n>/manifest.json` files.
+      3. Run `seed_variance.main(--collect --manifests-from ...)` and verify happy-path output,
+         frozen-baseline isolation, and `--collect` sweep behaviour.
+      4. Exercise the three real failure variants on the exact same scored seed outputs:
+         procedurally mixed (213/81 + 223/84), hardware-confounded (L4/bf16 + T4/fp16),
+         and fail-closed missing manifest.
+    """
+    import hashlib
+    import shutil
+
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    seeds = [42, 101, 202, 303, 404]
+    frozen_metric_names = (
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+    )
+    real_digests = {
+        name: hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest()
+        for name in (*frozen_metric_names, "benchmark_summary.md")
+    }
+
+    fake_repo, frozen_copy, frozen_digests = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = fake_repo / "reports" / "llm_distillation" / "seed_variance"
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+
+    # Reuse _make_fake_ollama_query() and apply a deterministic per-seed synthetic perturbation:
+    # for seed index k (0..4), flip the first k Task A `is_dse_listed_event=True` responses to
+    # False (with matching NON_DSE_IRRELEVANT / trading_code=None) so primary_agreement_pct
+    # varies across seeds (100.00%, 98.31%, 96.61%, 94.92%, 93.22%) with a real non-zero sd.
+    base_query = _make_fake_ollama_query()
+    for seed_idx, seed in enumerate(seeds):
+        flipped_count = 0
+
+        def _perturbed_query(
+            client: Any,
+            *,
+            model: str,
+            messages: list[dict[str, str]],
+            disable_thinking: bool = True,
+            json_schema: dict[str, Any] | None = None,
+            _limit: int = seed_idx,
+        ) -> tuple[str, float]:
+            nonlocal flipped_count
+            raw, lat = base_query(
+                client,
+                model=model,
+                messages=messages,
+                disable_thinking=disable_thinking,
+                json_schema=json_schema,
+            )
+            obj = json.loads(raw)
+            if (
+                flipped_count < _limit
+                and "is_dse_listed_event" in obj
+                and obj["is_dse_listed_event"] is True
+            ):
+                flipped_count += 1
+                obj["is_dse_listed_event"] = False
+                obj["event_type"] = "NON_DSE_IRRELEVANT"
+                obj["trading_code"] = None
+                return json.dumps(obj, ensure_ascii=False), lat + float(_limit)
+            return raw, lat
+
+        monkeypatch.setattr(eh, "_query_ollama", _perturbed_query)
+        eh.main(
+            [
+                "--model",
+                f"fake-seed-{seed}",
+                "--label",
+                f"qwen3_4b_distilled_seed{seed}",
+                "--no-think-flag",
+                "--report-dir",
+                str(quarantine_dir),
+            ]
+        )
+
+    # Frozen copies and real reports/llm_distillation/ must be untouched after all 5 scoring runs.
+    for name in (*frozen_metric_names, "benchmark_summary.md"):
+        assert hashlib.sha256((frozen_copy / name).read_bytes()).hexdigest() == frozen_digests[name]
+    for name, expected_sha in real_digests.items():
+        assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha
+
+    def _write_notebook_manifest(
+        drive_root: Path,
+        seed: int,
+        *,
+        train_rows: int = 213,
+        total_steps: int = 81,
+        gpu: str = "NVIDIA L4",
+        dtype: str = "bf16",
+    ) -> None:
+        m = {
+            "seed": seed,
+            "frozen_config": {
+                "model_name": "unsloth/Qwen3-4B-unsloth-bnb-4bit",
+                "max_seq_length": 3072,
+                "lora_r": 16,
+                "lora_alpha": 32,
+                "lora_dropout": 0.0,
+                "use_rslora": True,
+                "target_modules": [
+                    "q_proj",
+                    "k_proj",
+                    "v_proj",
+                    "o_proj",
+                    "gate_proj",
+                    "up_proj",
+                    "down_proj",
+                ],
+                "per_device_train_batch_size": 2,
+                "per_device_eval_batch_size": 2,
+                "gradient_accumulation_steps": 4,
+                "num_train_epochs": 3,
+                "learning_rate": 2e-4,
+                "lr_scheduler_type": "cosine",
+                "warmup_ratio": 0.06,
+                "weight_decay": 0.01,
+                "optim": "adamw_8bit",
+                "packing": False,
+            },
+            "varied": {"random_state": seed, "seed": seed, "data_seed": seed},
+            "library_versions": {"unsloth": "2026.1", "trl": "0.15.0"},
+            "trl_api_keys": {
+                "sft_config_seq_key": "max_seq_length",
+                "sft_trainer_tokenizer_key": "processing_class",
+            },
+            "rows": {
+                "train_formatted": 223,
+                "val_formatted": 46,
+                "train_used_by_trainer": train_rows,
+                "val_used_by_trainer": 45 if train_rows == 213 else 46,
+            },
+            "effective_config": {
+                "per_device_train_batch_size": 2,
+                "gradient_accumulation_steps": 4,
+                "steps_per_epoch": total_steps // 3,
+                "total_optimizer_steps": total_steps,
+                "packing": False,
+                "padding_free": False,
+                "warmup": {"warmup_steps": 5},
+                "dropped_over_length_rows": {
+                    "train": 223 - train_rows,
+                    "val": 1 if train_rows == 213 else 0,
+                },
+                "config_drift": [],
+            },
+            "hardware": {
+                "gpu": gpu,
+                "bf16_supported": dtype == "bf16",
+                "dtype": dtype,
+                "mismatched_with_earlier_seeds": [],
+            },
+            "train_runtime_sec": 1700.0,
+            "final_train_loss": 0.42,
+            "best_eval_loss": 0.51,
+            "eval_loss_per_epoch": [0.62, 0.54, 0.51],
+            "gguf_file": f"qwen3-4b-seed{seed}.Q4_K_M.gguf",
+            "proxy_preds_file": f"proxy_preds_seed_{seed}.jsonl",
+            "proxy_comparable_to_frozen_benchmark": False,
+            "wall_clock_sec": 3000.0,
+        }
+        sdir = drive_root / f"seed_{seed}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "manifest.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+
+    # 2. Build Drive manifest tree (all 5 seeds: 213 rows / 81 steps, NVIDIA L4 / bf16).
+    drive_happy = tmp_path / "drive_happy"
+    for s in seeds:
+        _write_notebook_manifest(drive_happy, s)
+
+    # 3. Run documented step 3 (`seed_variance --collect --manifests-from`) on the quarantine dir.
+    rc = sv.main(
+        [
+            "--report-dir",
+            str(frozen_copy),
+            "--seed-dir",
+            str(quarantine_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_happy),
+        ]
+    )
+    assert rc == 0
+
+    summary = json.loads(
+        (quarantine_dir / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    table_md = (quarantine_dir / "seed_variance_table.md").read_text(encoding="utf-8")
+
+    assert summary["n_seeds_completed"] == 5
+    assert summary["n_seeds_admitted"] == 5
+    assert summary["admitted_seeds"] == seeds
+    assert summary["procedure"]["mixed"] is False
+    assert summary["hardware"]["confounded"] is False
+
+    prim = summary["metrics"]["primary_agreement_pct"]
+    assert prim["n_seeds"] == 5
+    assert prim["sd"] is not None and prim["sd"] > 0
+    assert isinstance(prim.get("sd_95ci"), list) and len(prim["sd_95ci"]) == 2
+    assert prim["sd_95ci"][0] < prim["sd"] < prim["sd_95ci"][1]
+    assert summary["metrics"]["task_b_attention_label_matches_rule_pct"]["n_seeds"] == 5
+
+    for s in seeds:
+        assert str(s) in table_md
+    assert "Teacher Agreement (Primary) %" in table_md
+    assert "procedurally mixed" not in table_md.lower()
+    assert "hardware-confounded" not in table_md.lower()
+
+    # Safety-net --collect sweep check: verify `--collect` actually sweeps stray seed outputs
+    # from --report-dir into --seed-dir when they land outside quarantine.
+    stray_dir = tmp_path / "stray_report_dir"
+    stray_dir.mkdir(parents=True, exist_ok=True)
+    swept_seed_dir = tmp_path / "swept_seed_dir"
+    for s in seeds:
+        shutil.copy2(
+            quarantine_dir / f"metrics_qwen3_4b_distilled_seed{s}.json",
+            stray_dir / f"metrics_qwen3_4b_distilled_seed{s}.json",
+        )
+        shutil.copy2(
+            quarantine_dir / f"preds_qwen3_4b_distilled_seed{s}.jsonl",
+            stray_dir / f"preds_qwen3_4b_distilled_seed{s}.jsonl",
+        )
+    rc_sweep = sv.main(
+        [
+            "--report-dir",
+            str(stray_dir),
+            "--seed-dir",
+            str(swept_seed_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_happy),
+        ]
+    )
+    assert rc_sweep == 0
+    for s in seeds:
+        assert (swept_seed_dir / f"metrics_qwen3_4b_distilled_seed{s}.json").is_file()
+        assert not (stray_dir / f"metrics_qwen3_4b_distilled_seed{s}.json").exists()
+    swept_summary = json.loads(
+        (swept_seed_dir / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    assert swept_summary["n_seeds_admitted"] == 5
+
+    def _clone_scored_seeds(dest_dir: Path) -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for s in seeds:
+            shutil.copy2(
+                quarantine_dir / f"metrics_qwen3_4b_distilled_seed{s}.json",
+                dest_dir / f"metrics_qwen3_4b_distilled_seed{s}.json",
+            )
+            shutil.copy2(
+                quarantine_dir / f"preds_qwen3_4b_distilled_seed{s}.jsonl",
+                dest_dir / f"preds_qwen3_4b_distilled_seed{s}.jsonl",
+            )
+
+    # Variant A — Procedurally mixed: seed 404 uses 223 rows -> 84 steps while others use 213 -> 81.
+    mixed_seed_dir = tmp_path / "variant_mixed_seeds"
+    _clone_scored_seeds(mixed_seed_dir)
+    drive_mixed = tmp_path / "drive_mixed"
+    for s in seeds:
+        _write_notebook_manifest(
+            drive_mixed,
+            s,
+            train_rows=(223 if s == 404 else 213),
+            total_steps=(84 if s == 404 else 81),
+        )
+    rc_mixed = sv.main(
+        [
+            "--report-dir",
+            str(frozen_copy),
+            "--seed-dir",
+            str(mixed_seed_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_mixed),
+        ]
+    )
+    assert rc_mixed == 0
+    mixed_summary = json.loads(
+        (mixed_seed_dir / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    mixed_md = (mixed_seed_dir / "seed_variance_table.md").read_text(encoding="utf-8")
+    assert mixed_summary["n_seeds_admitted"] == 5
+    assert mixed_summary["procedure"]["mixed"] is True
+    assert "procedurally mixed" in mixed_md.lower()
+    assert "213 rows / 81 steps" in mixed_md
+    assert "223 rows / 84 steps" in mixed_md
+
+    # Variant B — Hardware-confounded: seed 404 ran on Tesla T4 / fp16 vs NVIDIA L4 / bf16.
+    hw_seed_dir = tmp_path / "variant_hw_seeds"
+    _clone_scored_seeds(hw_seed_dir)
+    drive_hw = tmp_path / "drive_hw"
+    for s in seeds:
+        _write_notebook_manifest(
+            drive_hw,
+            s,
+            gpu=("Tesla T4" if s == 404 else "NVIDIA L4"),
+            dtype=("fp16" if s == 404 else "bf16"),
+        )
+    rc_hw = sv.main(
+        [
+            "--report-dir",
+            str(frozen_copy),
+            "--seed-dir",
+            str(hw_seed_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_hw),
+        ]
+    )
+    assert rc_hw == 0
+    hw_summary = json.loads(
+        (hw_seed_dir / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    hw_md = (hw_seed_dir / "seed_variance_table.md").read_text(encoding="utf-8")
+    assert hw_summary["n_seeds_admitted"] == 5
+    assert hw_summary["hardware"]["confounded"] is True
+    assert "hardware-confounded" in hw_md.lower()
+    assert "Seed sd [95% CI on sd] (hardware-confounded)" in hw_md
+
+    # Variant C — Fail-closed: one manifest (seed 404) absent.
+    missing_seed_dir = tmp_path / "variant_missing_seeds"
+    _clone_scored_seeds(missing_seed_dir)
+    drive_missing = tmp_path / "drive_missing"
+    for s in seeds:
+        if s != 404:
+            _write_notebook_manifest(drive_missing, s)
+    capsys.readouterr()
+    rc_missing = sv.main(
+        [
+            "--report-dir",
+            str(frozen_copy),
+            "--seed-dir",
+            str(missing_seed_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_missing),
+        ]
+    )
+    err_out = capsys.readouterr().err
+    assert rc_missing != 0
+    assert "--manifests-from" in err_out
+    assert sv.DRIVE_SEED_VARIANCE_PATH in err_out
+    assert "404" in err_out
+
+
+def test_seed_variance_table_is_printable_on_a_windows_console(tmp_path: Path) -> None:
+    """The rendered table reaches the operator through `print(table)` in `main()`, and a stock
+    Windows console encodes stdout as cp1252. A typographic character with no cp1252 mapping
+    (U+2212 MINUS SIGN once sat in the `mean - 1 sd` clause) raised UnicodeEncodeError *after*
+    the summary and table had already been written, so a finished aggregate surfaced to the
+    operator as a traceback and a non-zero exit. Keep the table encodable, and keep the module
+    free of characters cp1252 cannot represent."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    summary = sv.aggregate(
+        _seed_metrics_dir(tmp_path, {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66, 404: 83.05})
+    )
+    table = sv.render_markdown(summary)
+
+    # The clause that carried the offending character must still be rendered, so this test
+    # cannot pass merely because the sd clause stopped being emitted.
+    assert "mean - 1 sd" in table
+    table.encode("cp1252")
+
+    source = Path(sv.__file__).read_text(encoding="utf-8")
+    unencodable = sorted(
+        {f"U+{ord(ch):04X}" for ch in source if ord(ch) > 127 and not _encodable_cp1252(ch)}
+    )
+    assert not unencodable, f"seed_variance.py holds characters cp1252 cannot encode: {unencodable}"
+
+
+def _encodable_cp1252(ch: str) -> bool:
+    try:
+        ch.encode("cp1252")
+    except UnicodeEncodeError:
+        return False
+    return True
