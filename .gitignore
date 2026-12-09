@@ -67,3 +67,11 @@ data/imports/*
 # Keep only the non-sensitive cache directory placeholder.
 !data/cache/.gitkeep
 .research_refs/
+
+# Local model weights and quantized exports (multi-GB; never committed).
+# The Modelfile is the deployed serving config and is small, so it is kept.
+/qwen distillation/*
+!/qwen distillation/Modelfile
+
+# Colab upload staging: duplicates data/research_datasets/ (private by policy above).
+/colab_upload_bundle/

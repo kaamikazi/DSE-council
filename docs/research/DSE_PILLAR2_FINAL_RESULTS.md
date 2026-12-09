@@ -1,0 +1,229 @@
+# Pillar 2 Final Results — Verifier-Filtered QLoRA Distillation for DSE Watchtower
+
+Updated 2026-12-09 inside `E:\DSE AutoTrader WorkCopy` (§5 seed-variance arm pre-registered; Sections 1–4 unchanged).
+Artifacts:
+- `reports/llm_distillation/distillation_filter_report.json`
+- `reports/llm_distillation/metrics_qwen3_4b_zeroshot.json`
+- `reports/llm_distillation/metrics_qwen3_4b_constrained_1shot.json`
+- `reports/llm_distillation/metrics_qwen3_4b_distilled.json`
+- `reports/llm_distillation/benchmark_summary.md` *(generated directly by `eval_harness.py`)*
+- `notebooks/DSE_Watchtower_Qwen3_4B_QLoRA_ColabPro.ipynb`
+- `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb` *(seed-variance arm, §5)*
+- `backend/app/research/llm_distillation/seed_variance.py` *(seed-variance aggregator, §5)*
+- Local 4-bit GGUF & Ollama model: `qwen distillation/Qwen3-4B.Q4_K_M.gguf` (2.50 GB) → `dse-watchtower-qwen3-4b`
+
+---
+
+## 1. Teacher Provenance, Verifier Filtering & Split-Hygiene Audit
+
+- **Teacher models:** `gemini-3.1-flash-lite` (183 raw generations) and `gemini-3.5-flash-lite` (168 raw generations), total **351** audited at `$0` API cost.
+- **Deterministic filter pass rate:** **328 / 351 (93.45%)** passed all 5 verifier checks → exported into `train.jsonl` (223), `val.jsonl` (46), `test.jsonl` (59); **23 (6.55%)** rejected (`11` ungrounded ratio numbers, `4` schema validation errors, `3` JSON arrays, `2` unknown DSE tickers, `2` ungrounded Watchtower metrics, `2` non-DSE tag mismatches).
+- **Split-hygiene audit (computed directly from `train.jsonl`, `val.jsonl`, `test.jsonl`):**
+  - Document/chunk `group_key` overlap: **0**
+  - Within-task ticker overlap: **0**
+  - Cross-task ticker overlap: **4 of 33 distinct test tickers** (`BANKASIA`, `DELTASPINN`, `REGENTTEX`, `SALVO` — 3 appeared as Task A English PSI in train and Task B Watchtower in test; 1 appeared as Task B Watchtower in train and Task A Bangla news in test). Future builds enforce entity-global split assignment in `corpus_builder.py`.
+
+---
+
+## 2. Three-Way Local RTX 3050 (4 GB VRAM) Benchmark (`N = 59`, Wilson 95% CIs)
+
+> **Important metric caveats:**
+> - **Verifier Conformity %** uses the *same* deterministic verifier that filtered the training set (conformity metric, not independent accuracy).
+> - **Empty gate list caveat:** A schema-valid Task B triage answer with `blocking_gates: []` counted as full conformity under the frozen 328/351 filter (which is why `qwen3_4b_constrained_1shot` scores 100.0% Task B conformity despite 0.0% Gate Populated). `Gate Populated %` is reported additively below without altering the frozen filter.
+> - **At-floor metrics & marginal overall Primary average warning:** Two of the three task-level primary metrics sit at their trivial constant-predictor majority floors (**Task B `attention_label`: 78.3% majority floor `[AT FLOOR]`**; **Task C `answerable_from_excerpt`: 75.0% majority floor at `n = 8` `[AT FLOOR]`**), where **no model demonstrates skill above a constant predictor**. Overall `Teacher Agreement (Primary)` (`84.75%` distilled vs. `74.58%` majority baseline + `9.15 pp` Wilson 95% CI half-width = `83.73%`) clears the threshold by only **1.02 pp (marginal)** while averaging over both at-floor components, and therefore overstates demonstrated capability when quoted without its floor.
+> - **Task B `attention_label` prompt-rule conformity (not correctness, at floor, demonstrably unreliable teacher on Class 3, and two open sub-questions):** `Task B Prompt-Rule Conformity %` (`task_b_attention_label_matches_rule_pct`) measures conformity to the `prompts.py:46` composite rule (using the authoritative `watchtower.py:1904-1906` formula to reconstruct legacy `raw_attention_label=None` records), **not** semantic correctness — `watchtower.py` keeps `_classify()` gated (`:1444-1479`) and reports `raw_attention_label` and `report_label` side by side (`:2071-2072`, `:1565`) with no precedence between them. On the derived composite target (20/23 `DATA_ISSUE`), a constant `'always DATA_ISSUE'` predictor scores **87.0%** (identical to `qwen3_4b_distilled`'s `87.0%`; `qwen3_4b_constrained_1shot` = `91.3%`; **`at_floor: true`**), so this diagnostic is also at its floor as a model metric and has value in **flagging target inconsistency rather than ranking models**. Across all 128 retained Task B teacher traces, **22 of 128** (`14 train / 3 val / 5 test`) diverge from the `prompts.py:46` composite (`reports/llm_distillation/task_b_attention_divergence_breakdown.json`): **3** `undetermined_pending_precedence_decision` (`1/1/1`), **8** `explained_by_else_branch_notation_ambiguity` (`5/0/3`), and **11** `teacher_error_under_any_reading` (`8/2/1`, e.g., `task_b_0019` emitting `HIGH_ATTENTION` at `score = 4` when `watchtower.py:1905` requires `score >= 8`). **Class 3 alone establishes that the teacher is demonstrably unreliable on Task B `attention_label`**, while Classes 1 and 2 remain open under the two independent undecided sub-questions in [KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md) (`2026-12-08`) and [VERIFIER_COVERAGE.md](VERIFIER_COVERAGE.md). Until resolved, neither the teacher label nor the derived composite is treated as ground truth and no accuracy claim is made on it.
+> - **Teacher Agreement (Primary / Secondary)** measures fidelity to verifier-filtered Gemini teacher outputs, not human-adjudicated ground truth (no human-adjudicated gold set exists yet).
+> - **`qwen3_4b_zeroshot`** is an **unprompted-format floor**; compare **`qwen3_4b_distilled`** against **`qwen3_4b_constrained_1shot`** (same base `qwen3:4b` with 1-shot verified exemplar + Ollama JSON-Schema grammar decoding) to isolate genuine distillation gains beyond formatting.
+
+| Model Run (`N = 59`) | Verifier Conformity % [95% CI] | Schema Valid % [95% CI] | Gate Populated % (Task B, n=23) [95% CI] | Task B Prompt-Rule Conformity % [95% CI] | Teacher Agreement (Primary) [95% CI] | Teacher Agreement (Secondary) [95% CI] | Mean Latency | p95 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *`majority_class_baseline` (constant predictor)* | n/a | n/a | n/a | 87.0% [67.9, 95.5] (`DATA_ISSUE`) **`[AT FLOOR]`** | **74.6% [62.2, 83.9]** | 27.8% [15.9, 44.0] *(cat. n=36)* | n/a | n/a |
+| `qwen3_4b_zeroshot` *(unprompted floor)* | 39.0% [27.6, 51.7] | 52.5% [40.0, 64.7] | 8.7% [2.4, 26.8] | 0.0% [0.0, 14.3] `[AT FLOOR]` | 37.3% [26.1, 50.0] | 36.2% [25.1, 48.9] | 18.8 s | 37.4 s |
+| `qwen3_4b_constrained_1shot` *(fair baseline)* | 83.0% [71.5, 90.5] | 94.9% [86.1, 98.3] | 0.0% [0.0, 14.3] | 91.3% [73.2, 97.6] `[AT FLOOR]` | 76.3% [64.0, 85.3] | 39.0% [27.6, 51.7] | 35.5 s | 89.2 s |
+| **`qwen3_4b_distilled`** (`dse-watchtower-qwen3-4b`) | **91.5%** [81.7, 96.3] | **98.3%** [91.0, 99.7] | **100.0%** [85.7, 100.0] | 87.0% [67.9, 95.5] `[AT FLOOR]` | **84.8%** [73.5, 91.8] | **77.7%** [65.6, 86.4] | **11.9 s** | **24.6 s** |
+
+---
+
+## 3. Per-Task Breakdown (with `n`, Majority Baselines, and Wilson 95% CIs)
+
+| Task (`n`) | Model Run | Verifier Conformity % [95% CI] | Gate Populated % [95% CI] | Task B Prompt-Rule Conformity % [95% CI] | Teacher Agreement (Primary) [95% CI] | Teacher Agreement (Secondary) [95% CI] |
+|---|---|---:|---:|---:|---:|---:|
+| **Task A** — Bilingual DSE Disclosures (`n = 28`) | *`majority_class_baseline`* | n/a | n/a | n/a | 71.4% [52.9, 84.7] (`True`) | 28.6% [15.3, 47.1] |
+| | `qwen3_4b_zeroshot` | 46.4% [29.5, 64.2] | n/a | n/a | 50.0% [32.6, 67.4] | 42.9% [26.5, 60.9] |
+| | `qwen3_4b_constrained_1shot` | 67.9% [49.3, 82.1] | n/a | n/a | 67.9% [49.3, 82.1] | 53.6% [35.8, 70.5] |
+| | **`qwen3_4b_distilled`** | **82.1%** [64.4, 92.1] | n/a | n/a | **92.9%** [77.4, 98.0] | **78.6%** [60.5, 89.8] |
+| **Task B** — Watchtower Governance Triage (`n = 23`) | *`majority_class_baseline`* | n/a | n/a | 87.0% [67.9, 95.5] (`DATA_ISSUE`) **`[AT FLOOR]`** | 78.3% [58.1, 90.3] (`DATA_ISSUE`) **`[AT FLOOR]`** | n/a (multi-label) |
+| | `qwen3_4b_zeroshot` | 8.7% [2.4, 26.8] | 8.7% [2.4, 26.8] | 0.0% [0.0, 14.3] `[AT FLOOR]` | 4.3% [0.8, 21.0] `[AT FLOOR]` | 5.8% [1.3, 23.0] |
+| | `qwen3_4b_constrained_1shot` | 100.0% [85.7, 100.0] | 0.0% [0.0, 14.3] | 91.3% [73.2, 97.6] `[AT FLOOR]` | 82.6% [62.9, 93.0] `[AT FLOOR]` | 0.0% [0.0, 14.3] |
+| | **`qwen3_4b_distilled`** | **100.0%** [85.7, 100.0] | **100.0%** [85.7, 100.0] | 87.0% [67.9, 95.5] `[AT FLOOR]` | 78.3% [58.1, 90.3] `[AT FLOOR]` | **68.8%** [48.4, 83.9] |
+| **Task C** — BSEC/DSE/CDBL Regulatory PDFs (`n = 8`, *underpowered*) | *`majority_class_baseline`* | n/a | n/a | n/a | 75.0% [40.9, 92.9] (`False`) **`[AT FLOOR]`** | 25.0% [7.1, 59.1] |
+| | `qwen3_4b_zeroshot` | 100.0% [67.6, 100.0] | n/a | n/a | 87.5% [52.9, 97.8] `[AT FLOOR]` | 100.0% [67.6, 100.0] |
+| | `qwen3_4b_constrained_1shot` | 87.5% [52.9, 97.8] | n/a | n/a | 87.5% [52.9, 97.8] `[AT FLOOR]` | 100.0% [67.6, 100.0] |
+| | **`qwen3_4b_distilled`** | **100.0%** [67.6, 100.0] | n/a | n/a | 75.0% [40.9, 92.9] `[AT FLOOR]` | **100.0%** [67.6, 100.0] |
+
+### Honest Decomposition of What Distillation Actually Contributed
+1. **Most of the raw `39.0% → 91.5%` Verifier Conformity jump is schema formatting:** Constrained decoding + 1-shot prompting alone lifts base `qwen3:4b` from `39.0%` to `83.0%` (and lifts Task B Verifier Conformity from `8.7%` to `100.0%`, though with `0.0%` Gate Populated under Ollama's grammar decoding).
+2. **Demonstrated semantic gains are concentrated on the informative non-floor metrics (Task A & Task B blocking gates):** Neither Task B `attention_label` (`78.3%` Teacher Agreement floor; `87.0%` Prompt-Rule Conformity floor; open gate-vs.-score precedence decision in [KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md)) nor Task C `answerable_from_excerpt` (`75.0%` majority floor at `n = 8`) demonstrates skill above a constant predictor — and overall Primary agreement (`84.75%`) clears the `83.73%` majority+CI threshold by a marginal `1.02 pp`. Genuine distillation gains over constrained 1-shot appear on **Task A** (`is_dse_listed_event`: `67.9% → 92.9%` vs. `71.4%` floor; `event_type`: `53.6% → 78.6%` vs. `28.6%` floor) and **Task B `blocking_gates`** (`0.0% → 100.0%` populated; `0.0% → 68.8%` gate Jaccard).
+3. **3× operational speedup on 4 GB VRAM:** Eliminating the 1-shot prompt overhead and grammar mask cuts mean latency from **35.5 s → 11.9 s** and p95 tail latency from **89.2 s → 24.6 s** on an RTX 3050 Laptop GPU.
+
+---
+
+## 4. Verifier Coverage, Unmeasured Semantic Correctness & Open Design Decision
+
+As documented in [VERIFIER_COVERAGE.md](VERIFIER_COVERAGE.md), every check in `verifier.py` (`schema_valid`, `ticker_valid`, `numeric_date_grounded`, `evidence_grounded`, `safety_invariant_pass`, plus additive diagnostics `gates_populated` and `attention_label_matches_rule`) is purely syntactic, structural, surface-grounding, or prompt-rule conformity; **none tests semantic correctness**. Accordingly, **true semantic accuracy and the overall Gemini teacher error rate are currently unmeasured** — though on Task B `attention_label`, the 11 Class 3 traces in `reports/llm_distillation/task_b_attention_divergence_breakdown.json` already demonstrate teacher unreliability under any reading, while Class 1 (`3` traces: gate precedence) and Class 2 (`8` traces: `report_label/NORMAL` else-branch notation) remain two **undecided open sub-questions** in [KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md) (`2026-12-08`); no accuracy claim is made on Task B `attention_label`.
+
+A re-scoped, blank, blind 59-item human-adjudication worksheet (`reports/llm_distillation/human_adjudication_worksheet.jsonl`), companion rubric (`reports/llm_distillation/ADJUDICATION_INSTRUCTIONS.md`), and fail-closed scorer (`backend/app/research/llm_distillation/adjudication.py`) have been prepared, **with zero human labels filled in**. Task B `attention_label` is excluded from human adjudication, and ordinal output-quality fields (`correct` / `partially_correct` / `incorrect`) cover `evidence_spans`, `key_observed_metrics`, `required_operator_actions`, `operator_briefing`, and `cited_clauses`. No human-adjudicated gold set exists until the human operator completes all 59 rows and runs the scoring harness; until then, every score in Sections 2–3 above must be read strictly as deterministic filter conformity, prompt-rule conformity, or Gemini teacher fidelity.
+
+---
+
+## 5. Training-Seed Variance Arm (pre-registered 2026-12-09, results pending)
+
+> **Status: pre-registered, not yet run.** This section fixes the interpretation rules
+> *before* any seed has been trained or scored, so the arm cannot be read post-hoc in the
+> distilled model's favour. The table below is a skeleton; `reports/llm_distillation/seed_variance_table.md`
+> replaces it verbatim once seeds complete. No number in Sections 1–4 changes as a result of
+> this arm — the seed arm reports *precision*, it does not restate the point estimates.
+
+### 5.1 Why this arm exists
+
+Every figure in Sections 2–3 comes from **one** QLoRA training run. The distilled-vs-baseline
+gaps are therefore confounded with training noise: nothing published so far distinguishes
+"distillation moved Task A `event_type` from 53.6% to 78.6%" from "this particular seed did."
+The arm retrains the **identical** configuration under
+`SEEDS = [42, 101, 202, 303, 404]` on the **same frozen splits** (223 / 46 / 59, asserted at
+load) and scores each seed's Q4_K_M GGUF through the **same audited Ollama path** as the
+frozen run — constrained `format: "json"` decoding, `num_predict=512`, `num_ctx=4096`,
+`repeat_penalty=1.05`, `think=False`.
+
+Only the seed varies, and it varies in all three places that matter: LoRA initialisation
+(`random_state`), data order (`data_seed`) and global RNG (`seed`). Everything else is pinned
+in the `FROZEN` dict of `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb`.
+
+**Environment caveat.** The original run installed `unsloth trl datasets accelerate
+bitsandbytes` unpinned and never recorded the resulting versions, so there is no version set
+to pin back to. The seed notebook records versions in every per-seed manifest. Consequence:
+this arm measures seed variance **within one library set**, and seed 42 is an *approximate*
+reproduction of the frozen run, not an exact one.
+
+### 5.2 Pre-registered interpretation rules
+
+| # | Rule |
+|---|---|
+| **R1** | Report the **mean** across seeds. Never the best seed. Selecting the best of 5 seeds and quoting it beside a single-run baseline would inflate every gap by construction. |
+| **R2** | The **headline point estimate stays seed 42**, the deployed artifact. The mean of 5 seeds corresponds to no model that exists and none that can be shipped; the seed spread is a *precision envelope* on the deployed number, not a replacement for it. |
+| **R3** | **Seed sd and the Wilson 95% CI are different noise sources and are never summed.** The Wilson intervals in Sections 2–3 are sampling noise on `N = 59` (half-widths ≈ 9–22 pp); seed sd is training noise. At `N = 59` the Wilson interval is expected to dominate by an order of magnitude, and a small seed sd must not be presented as though the benchmark were precise. |
+| **R4** | **A small sd on an at-floor metric is degeneracy, not precision.** Task B `attention_label` (78.3% floor), Task B Prompt-Rule Conformity (87.0% floor) and Task C `answerable_from_excerpt` (75.0% floor, `n = 8`) are expected to be pinned at or near their constant-predictor floors across *all* seeds. A sd of 0.0 there means the metric cannot move, not that the model is reliable. These rows carry `[AT FLOOR]` in the generated table. |
+| **R5** | **Withdrawal rule for the marginal clearance.** Overall `Teacher Agreement (Primary)` clears its majority+CI threshold (`74.58% + 9.15 pp = 83.73%`) by only **1.02 pp**. If `(seed mean − 1 sd) < 83.73%`, the clearance claim is **withdrawn** and Section 2's "clears the threshold by 1.02 pp" must be restated as *not distinguishable from training noise*. This rule is fixed now, before the seeds are known. |
+| **R6** | **Fewer than 3 completed seeds → no sd is reported at all.** Per-seed values are listed and the suppression is stated. A 2-seed "sd" is not a spread estimate. |
+| **R7** | **Seed 42 is the reproduction check and is reported first.** A non-trivial delta against the frozen run on any conformity or agreement metric means the library set moved (§5.1), and must be resolved before the other seeds are interpreted. Latency is excluded from the drift check — it tracks host thermal and load state, not the seed. |
+
+### 5.3 Results
+
+<!-- BEGIN SEED VARIANCE TABLE - replaced verbatim from reports/llm_distillation/seed_variance_table.md -->
+
+*Pending. No seed has been trained or scored.*
+
+To populate: run `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb` on Colab Pro,
+then for each seed, from `backend/`:
+
+```powershell
+ollama create dse-watchtower-qwen3-4b-seed101 -f Modelfile
+```
+
+```powershell
+python -m app.research.llm_distillation.eval_harness --model dse-watchtower-qwen3-4b-seed101 --label qwen3_4b_distilled_seed101 --no-think-flag
+```
+
+Then, once all seeds are scored:
+
+```powershell
+python -m app.research.llm_distillation.seed_variance --collect
+```
+
+> **Why `--collect` is mandatory, not cosmetic.** `eval_harness` writes every run into
+> `reports/llm_distillation` with no option to redirect it, so a scored seed lands beside the
+> frozen artifacts. `eval_harness.backfill_additive_metrics` globs **`metrics_*.json`** and
+> feeds every match into `compute_majority_baselines`, then **writes the result back to each
+> file**. A seed metrics file left in that directory would therefore rewrite
+> `majority_baselines.*.best_model_run` and `best_model_pct` *inside the frozen
+> `metrics_qwen3_4b_distilled.json`* on the next `--render-only`, and add five seed rows to
+> `benchmark_summary.md`. `--collect` moves the seed-labelled files into
+> `reports/llm_distillation/seed_variance/` before that can happen; it touches only filenames
+> carrying a `_seed<n>` suffix and hard-refuses every frozen basename. Run it after scoring,
+> and do not run `eval_harness --render-only` while seed files sit in the frozen directory.
+
+| Metric | Frozen single run (seed 42) | Seed mean | Seed sd [95% CI on sd] | Min | Max | Range | Seeds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Verifier Conformity % | 91.53 | — | — | — | — | — | 0 |
+| Schema Valid % | 98.31 | — | — | — | — | — | 0 |
+| Gate Populated % (Task B, n=23) | 100.0 | — | — | — | — | — | 0 |
+| Task B Prompt-Rule Conformity % `[AT FLOOR]` | 86.96 | — | — | — | — | — | 0 |
+| Teacher Agreement (Primary) % | 84.75 | — | — | — | — | — | 0 |
+| Teacher Agreement (Secondary) % | 77.68 | — | — | — | — | — | 0 |
+| Task A Primary % | 92.86 | — | — | — | — | — | 0 |
+| Task B Primary % `[AT FLOOR]` | 78.26 | — | — | — | — | — | 0 |
+| Task B Gate Jaccard % | 68.84 | — | — | — | — | — | 0 |
+| Task C Primary % `[AT FLOOR]` | 75.00 | — | — | — | — | — | 0 |
+| Mean Latency (ms) | 11858.3 | — | — | — | — | — | 0 |
+| p95 Latency (ms) | 24551.8 | — | — | — | — | — | 0 |
+
+**Overall Primary clearance under seed variance (R5):** threshold **83.73%**
+(majority 74.58% + Wilson 95% half-width 9.15 pp); frozen run **84.75%** (margin **1.02 pp**).
+Seed mean and `mean − 1 sd`: *pending*.
+
+**Verdict:** *pending — R5 is decided by the aggregator, not by hand.*
+
+<!-- END SEED VARIANCE TABLE -->
+
+### 5.4 The sd is itself imprecise
+
+With `k` seeds the sample sd has `k − 1` degrees of freedom, so it carries a wide interval of
+its own. The aggregator reports a two-sided 95% χ² interval on every sd: at **`k = 5`** it runs
+from **0.60×** to **2.87×** the point estimate, and at `k = 3` from **0.52×** to **6.28×**. A
+reported sd of `0.6 pp` at 5 seeds is consistent with a true sd anywhere between roughly
+`0.36 pp` and `1.7 pp`. Quote the interval, not the bare sd.
+
+### 5.5 What this arm does *not* address
+
+Seed variance is one of several open issues and the narrowest of them. It does **not** touch:
+
+- **Test-set sampling noise** — `N = 59` with per-task `n` of 28 / 23 / 8. This is the dominant
+  uncertainty and is already reported as Wilson 95% CIs (R3).
+- **Teacher error** — the 11 Class 3 traces in `task_b_attention_divergence_breakdown.json`
+  establish the teacher is demonstrably unreliable on Task B `attention_label` under any
+  reading. Retraining under 5 seeds does not improve a wrong target.
+- **The two open Task B `attention_label` sub-questions** (gate-vs-score precedence; the
+  `report_label/NORMAL` else-branch notation) recorded in [KNOWN_LIMITATIONS.md](../KNOWN_LIMITATIONS.md).
+- **Cross-task ticker overlap** — 4 of 33 distinct test tickers. Every seed trains on the same
+  contaminated split assignment, so the arm reproduces that leakage 5 times rather than
+  measuring it. Fixing it requires the entity-global split rebuild, which is a separate arm.
+- **Absence of a human-adjudicated gold set** — all 59 worksheet rows remain blank, so every
+  figure above is still filter conformity, prompt-rule conformity, or teacher fidelity, never
+  accuracy.
+
+### 5.6 Artifacts
+
+- `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb` — training arm; writes only
+  to `seed_variance/seed_<n>/`, resumable, exports a per-seed Q4_K_M GGUF with the **deployed**
+  `Modelfile` byte-for-byte.
+- `backend/app/research/llm_distillation/seed_variance.py` — aggregator implementing R1–R7;
+  read-only against frozen artifacts and hard-refuses to write any frozen filename.
+- `backend/tests/test_llm_distillation.py` — **R1–R7 are enforced by the test suite**, one test
+  per rule (10 tests, `-k seed_variance`), so the pre-registration is machine-checked rather
+  than a prose promise. Each was mutation-tested: breaking a rule in the aggregator makes its
+  test fail. The suite also pins the Gate Populated % derivation to the three published
+  figures (8.7 / 0.0 / 100.0) and guards the `--collect` quarantine path against modifying any
+  frozen artifact.
+- `reports/llm_distillation/seed_variance/` *(generated)* — quarantined seed outputs:
+  per-seed `metrics_qwen3_4b_distilled_seed<n>.json` and `preds_…jsonl`, plus
+  `seed_variance_summary.json` (per-seed values, mean, sd, sd interval, reproduction deltas,
+  R5 verdict) and `seed_variance_table.md` (the §5.3 replacement table). Kept out of the
+  frozen report directory for the reason given in §5.3.
+
+> **Proxy predictions are excluded from this document.** The seed notebook also writes
+> in-notebook `proxy_preds_seed_<n>.jsonl` from unconstrained HuggingFace `generate()`, tagged
+> `"generation_stack": "hf_transformers_unconstrained"` and
+> `"proxy_comparable_to_frozen_benchmark": false`. Those exist only to confirm a seed trained
+> at all. They have no JSON-grammar constraint, so their schema-validity rate is systematically
+> lower for reasons unrelated to the seed, and **no proxy number may appear in any table that
+> also contains a frozen number.**

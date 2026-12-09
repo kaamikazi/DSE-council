@@ -1,0 +1,459 @@
+"""Aggregate the Pillar 2 seed-variance arm into mean +/- sd, under pre-registered rules.
+
+Reads the per-seed `metrics_qwen3_4b_distilled_seed<n>.json` files produced by running
+`eval_harness` against each seed's Q4_K_M GGUF through Ollama, and emits a summary JSON
+plus a markdown table for `docs/research/DSE_PILLAR2_FINAL_RESULTS.md` Section 5.
+
+Read-only with respect to every frozen artifact. It never writes a `metrics_*.json`,
+`preds_*.jsonl`, ledger, split or filter-report file, and it refuses to run if asked to
+write to a frozen filename.
+
+The interpretation rules this implements are pre-registered in Section 5 of
+`docs/research/DSE_PILLAR2_FINAL_RESULTS.md`, fixed before any seed was scored:
+
+  R1  Report the mean across seeds. Never the best seed.
+  R2  The headline point estimate stays seed 42 (the deployed artifact); the seed spread
+      is a precision envelope on it, because the mean of k seeds is not a shippable model.
+  R3  Seed sd and the Wilson 95% CI are different noise sources. Report both, never summed.
+  R4  A small sd on an at-floor metric is degeneracy, not precision.
+  R5  Overall Primary clears its majority+CI threshold by only 1.02 pp. If
+      (seed mean - seed sd) falls below that threshold, the clearance claim is withdrawn.
+  R6  Fewer than 3 completed seeds: report the values, report no sd.
+  R7  Seed 42 is the reproduction check against the frozen run; a mismatch indicates
+      library drift (versions are recorded per seed in the notebook manifests) and is
+      reported before any other seed is interpreted.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import statistics
+from pathlib import Path
+from typing import Any
+
+from .corpus_builder import REPO_ROOT
+
+FROZEN_REPORT_DIR = REPO_ROOT / "reports" / "llm_distillation"
+# Seed outputs are quarantined in a subdirectory. They must NOT sit beside the frozen
+# metrics_*.json: eval_harness.backfill_additive_metrics globs `metrics_*.json` and feeds
+# every match into compute_majority_baselines, then writes the result back. A seed file left
+# in the frozen directory would therefore rewrite `best_model_run` / `best_model_pct` inside
+# the frozen metrics on the next `--render-only`, and add seed rows to benchmark_summary.md.
+SEED_DIR = FROZEN_REPORT_DIR / "seed_variance"
+
+# Names that must never be overwritten by this module.
+FROZEN_BASENAMES = frozenset(
+    {
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+        "preds_qwen3_4b_distilled.jsonl",
+        "preds_qwen3_4b_zeroshot.jsonl",
+        "preds_qwen3_4b_constrained_1shot.jsonl",
+        "distillation_filter_report.json",
+        "benchmark_summary.md",
+        "human_adjudication_worksheet.jsonl",
+        "task_b_attention_divergence_breakdown.json",
+    }
+)
+
+REFERENCE_SEED = 42
+MIN_SEEDS_FOR_SD = 3
+
+# Frozen single-run values, for the seed-42 reproduction check (R7).
+FROZEN_DISTILLED = {
+    "overall_verifier_pass_pct": 91.53,
+    "schema_valid_pct": 98.31,
+    "gate_populated_pct": 100.0,
+    "task_b_attention_label_matches_rule_pct": 86.96,
+    "primary_agreement_pct": 84.75,
+    "secondary_agreement_pct": 77.68,
+    "mean_latency_ms": 11858.3,
+    "p95_latency_ms": 24551.8,
+}
+
+# Pre-registered threshold for overall Primary: majority 74.58% + Wilson half-width 9.15 pp.
+OVERALL_PRIMARY_THRESHOLD_PCT = 83.73
+
+# Metrics that sit at their constant-predictor floor in the frozen run (R4).
+AT_FLOOR_METRICS = frozenset(
+    {
+        "task_b_attention_label_matches_rule_pct",
+        "by_task.task_b_watchtower_triage.primary_agreement_pct",
+        "by_task.task_c_regulatory_grounding.primary_agreement_pct",
+    }
+)
+
+# Two-sided 95% chi-square quantiles, df 1..9, for the sd's own interval.
+_CHI2_95 = {
+    1: (0.000982, 5.023886),
+    2: (0.050636, 7.377759),
+    3: (0.215795, 9.348404),
+    4: (0.484419, 11.143287),
+    5: (0.831212, 12.832502),
+    6: (1.237344, 14.449375),
+    7: (1.689869, 16.012764),
+    8: (2.179731, 17.534546),
+    9: (2.700389, 19.022768),
+}
+
+METRIC_LABELS = [
+    ("overall_verifier_pass_pct", "Verifier Conformity %"),
+    ("schema_valid_pct", "Schema Valid %"),
+    ("gate_populated_pct", "Gate Populated % (Task B, n=23)"),
+    ("task_b_attention_label_matches_rule_pct", "Task B Prompt-Rule Conformity %"),
+    ("primary_agreement_pct", "Teacher Agreement (Primary) %"),
+    ("secondary_agreement_pct", "Teacher Agreement (Secondary) %"),
+    ("by_task.task_a_disclosure.primary_agreement_pct", "Task A Primary %"),
+    ("by_task.task_b_watchtower_triage.primary_agreement_pct", "Task B Primary %"),
+    ("by_task.task_b_watchtower_triage.secondary_agreement_pct", "Task B Gate Jaccard %"),
+    ("by_task.task_c_regulatory_grounding.primary_agreement_pct", "Task C Primary %"),
+    ("mean_latency_ms", "Mean Latency (ms)"),
+    ("p95_latency_ms", "p95 Latency (ms)"),
+]
+
+SEED_LABEL_RE = re.compile(r"^metrics_qwen3_4b_distilled_seed(\d+)\.json$")
+
+
+def _assert_not_frozen(path: Path) -> None:
+    if path.name in FROZEN_BASENAMES:
+        raise ValueError(
+            f"Refusing to write {path.name}: it is a frozen Pillar 2 artifact. "
+            "The seed-variance arm is strictly additive."
+        )
+
+
+def _dig(data: dict[str, Any], dotted: str) -> float | None:
+    cur: Any = data
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return None if cur is None else float(cur)
+
+
+def derive_gate_populated_pct(report_dir: Path, run_label: str) -> float | None:
+    """Gate Populated % for Task B, by the same derivation the benchmark renderer uses.
+
+    Counts Task B predictions whose `parsed_output.blocking_gates` is non-empty. This
+    reproduces the published 8.7 / 0.0 / 100.0 exactly for the three frozen runs, whose
+    preds predate the additive `gates_populated` verifier check and carry it as null.
+    """
+    preds_file = report_dir / f"preds_{run_label}.jsonl"
+    if not preds_file.exists():
+        return None
+    preds = [
+        json.loads(line)
+        for line in preds_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    task_b = [p for p in preds if p.get("task_type") == "task_b_watchtower_triage"]
+    if not task_b:
+        return None
+    hits = sum(1 for p in task_b if bool((p.get("parsed_output") or {}).get("blocking_gates")))
+    return round(100.0 * hits / len(task_b), 2)
+
+
+def load_seed_metrics(report_dir: Path) -> dict[int, dict[str, Any]]:
+    """Load every per-seed metrics file, keyed by seed. Frozen files are not included."""
+    out: dict[int, dict[str, Any]] = {}
+    for path in sorted(report_dir.glob("metrics_qwen3_4b_distilled_seed*.json")):
+        match = SEED_LABEL_RE.match(path.name)
+        if match is None:
+            continue
+        seed = int(match.group(1))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("gate_populated_pct") is None:
+            gp = data.get("task_b_gates_populated_pct")
+            if gp is None:
+                gp = derive_gate_populated_pct(report_dir, str(data.get("run_label", "")))
+            data["gate_populated_pct"] = gp
+        out[seed] = data
+    return out
+
+
+def sd_interval(sd: float, n: int) -> tuple[float, float] | None:
+    """Two-sided 95% interval for a sample sd from n observations (chi-square, df = n-1).
+
+    With a handful of seeds the sd is itself very imprecise; at n = 5 the interval runs
+    from about 0.60x to 2.87x the point estimate. Reporting the sd without this is how a
+    5-seed arm gets mistaken for a precision claim.
+    """
+    df = n - 1
+    if df not in _CHI2_95:
+        return None
+    lo_q, hi_q = _CHI2_95[df]
+    return (sd * math.sqrt(df / hi_q), sd * math.sqrt(df / lo_q))
+
+
+def collect_seed_outputs(
+    frozen_dir: Path = FROZEN_REPORT_DIR, seed_dir: Path = SEED_DIR
+) -> list[tuple[Path, Path]]:
+    """Move seed-labelled eval outputs out of the frozen report directory.
+
+    `eval_harness` always writes to `reports/llm_distillation`, so a scored seed lands beside
+    the frozen artifacts. Left there it would be picked up by `backfill_additive_metrics`'s
+    `metrics_*.json` glob and silently rewrite the frozen baselines. This moves only files
+    whose name carries a `_seed<n>` suffix, and refuses any frozen basename outright.
+    """
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    moved: list[tuple[Path, Path]] = []
+    patterns = ("metrics_qwen3_4b_distilled_seed*.json", "preds_qwen3_4b_distilled_seed*.jsonl")
+    for pattern in patterns:
+        for src in sorted(frozen_dir.glob(pattern)):
+            if src.name in FROZEN_BASENAMES:
+                raise ValueError(f"Refusing to move frozen artifact {src.name}")
+            if not re.search(r"_seed\d+\.(json|jsonl)$", src.name):
+                raise ValueError(f"Refusing to move {src.name}: no _seed<n> suffix")
+            dest = seed_dir / src.name
+            src.replace(dest)
+            moved.append((src, dest))
+    return moved
+
+
+def aggregate(report_dir: Path) -> dict[str, Any]:
+    per_seed = load_seed_metrics(report_dir)
+    seeds = sorted(per_seed)
+    n = len(seeds)
+
+    metrics: dict[str, Any] = {}
+    for key, label in METRIC_LABELS:
+        values = {s: _dig(per_seed[s], key) for s in seeds}
+        present = {s: v for s, v in values.items() if v is not None}
+        entry: dict[str, Any] = {
+            "label": label,
+            "n_seeds": len(present),
+            "per_seed": present,
+            "at_floor_in_frozen_run": key in AT_FLOOR_METRICS,
+            "frozen_single_run": FROZEN_DISTILLED.get(key),
+        }
+        if present:
+            vals = list(present.values())
+            entry["mean"] = round(statistics.mean(vals), 4)
+            entry["min"] = min(vals)
+            entry["max"] = max(vals)
+            entry["range_pp"] = round(max(vals) - min(vals), 4)
+            entry["seed_42"] = present.get(REFERENCE_SEED)
+            if len(vals) >= MIN_SEEDS_FOR_SD:
+                sd = statistics.stdev(vals)
+                entry["sd"] = round(sd, 4)
+                interval = sd_interval(sd, len(vals))
+                if interval is not None:
+                    entry["sd_95ci"] = [round(interval[0], 4), round(interval[1], 4)]
+            else:
+                entry["sd"] = None
+                entry["sd_suppressed_reason"] = (
+                    f"R6: {len(vals)} seed(s) completed; fewer than {MIN_SEEDS_FOR_SD} "
+                    "is too few for a meaningful sd."
+                )
+            if entry["at_floor_in_frozen_run"]:
+                entry["floor_warning"] = (
+                    "R4: this metric is at its constant-predictor floor in the frozen run. "
+                    "A small sd here reflects a degenerate target, not model precision."
+                )
+        metrics[key] = entry
+
+    # R7 - seed 42 reproduction check, reported before anything else is interpreted.
+    repro: dict[str, Any] = {"seed_42_present": REFERENCE_SEED in per_seed, "deltas": {}}
+    if REFERENCE_SEED in per_seed:
+        for key, frozen_value in FROZEN_DISTILLED.items():
+            got = metrics.get(key, {}).get("per_seed", {}).get(REFERENCE_SEED)
+            if got is not None:
+                repro["deltas"][key] = round(got - frozen_value, 4)
+        pct_deltas = [
+            abs(v) for k, v in repro["deltas"].items() if not k.endswith("_latency_ms")
+        ]
+        repro["max_abs_pct_delta_pp"] = round(max(pct_deltas), 4) if pct_deltas else None
+        repro["note"] = (
+            "Percentage-point deltas of seed 42 against the frozen single run. Latency is "
+            "excluded from the drift check: it depends on the host machine's thermal and "
+            "load state, not on the seed. A non-trivial delta on the conformity or "
+            "agreement metrics means the library set moved (the original run's versions "
+            "were never recorded); resolve that before interpreting the other seeds."
+        )
+
+    # R5 - does the marginal overall-Primary clearance survive seed variance?
+    primary = metrics.get("primary_agreement_pct", {})
+    clearance: dict[str, Any] = {
+        "threshold_pct": OVERALL_PRIMARY_THRESHOLD_PCT,
+        "threshold_basis": "majority 74.58% + Wilson 95% half-width 9.15 pp",
+        "frozen_single_run_pct": FROZEN_DISTILLED["primary_agreement_pct"],
+        "frozen_margin_pp": round(
+            FROZEN_DISTILLED["primary_agreement_pct"] - OVERALL_PRIMARY_THRESHOLD_PCT, 4
+        ),
+    }
+    if primary.get("mean") is not None:
+        clearance["seed_mean_pct"] = primary["mean"]
+        clearance["seed_mean_margin_pp"] = round(
+            primary["mean"] - OVERALL_PRIMARY_THRESHOLD_PCT, 4
+        )
+        if primary.get("sd") is not None:
+            lower = primary["mean"] - primary["sd"]
+            clearance["mean_minus_sd_pct"] = round(lower, 4)
+            clearance["survives_seed_variance"] = bool(lower >= OVERALL_PRIMARY_THRESHOLD_PCT)
+            clearance["verdict"] = (
+                "Clearance holds at mean - 1 sd. It remains marginal and still averages "
+                "over two at-floor components."
+                if clearance["survives_seed_variance"]
+                else "R5: WITHDRAW the clearance claim. Mean - 1 sd falls below the "
+                "majority+CI threshold, so the 1.02 pp margin is not distinguishable "
+                "from training noise."
+            )
+        else:
+            clearance["survives_seed_variance"] = None
+            clearance["verdict"] = (
+                "Undetermined: too few seeds for an sd, so the clearance claim can be "
+                "neither confirmed nor withdrawn."
+            )
+    else:
+        clearance["survives_seed_variance"] = None
+        clearance["verdict"] = "No seed results available."
+
+    return {
+        "arm": "pillar2_seed_variance",
+        "n_seeds_completed": n,
+        "seeds_completed": seeds,
+        "reference_seed": REFERENCE_SEED,
+        "reproduction_check": repro,
+        "overall_primary_clearance": clearance,
+        "metrics": metrics,
+        "scope": (
+            "Training-seed variance only, measured on the frozen 59-item test set through "
+            "the audited Ollama eval path. It does not address test-set sampling noise "
+            "(reported separately as Wilson 95% CIs), teacher error, the cross-task ticker "
+            "overlap, or the open Task B attention_label specification questions."
+        ),
+        "rules": "R1-R7, pre-registered in DSE_PILLAR2_FINAL_RESULTS.md Section 5.",
+    }
+
+
+def render_markdown(summary: dict[str, Any]) -> str:
+    n = summary["n_seeds_completed"]
+    seeds = summary["seeds_completed"]
+    lines: list[str] = []
+    lines.append(
+        f"**Seeds completed: {n}** (`{', '.join(str(s) for s in seeds)}`). "
+        f"Reference seed `{summary['reference_seed']}` = the deployed artifact."
+    )
+    lines.append("")
+
+    repro = summary["reproduction_check"]
+    if not repro["seed_42_present"]:
+        lines.append(
+            "> **Reproduction check not available:** seed 42 has not been scored, so there is "
+            "no check against the frozen run. Interpret the remaining seeds with that gap in mind."
+        )
+    else:
+        mx = repro.get("max_abs_pct_delta_pp")
+        lines.append(
+            f"> **Reproduction check (R7):** seed 42 vs. the frozen single run — largest "
+            f"absolute delta on a conformity/agreement metric is **{mx} pp**. "
+            f"Per-metric deltas are in `seed_variance_summary.json`."
+        )
+    lines.append("")
+
+    if n < MIN_SEEDS_FOR_SD:
+        lines.append(
+            f"> **No standard deviations reported (R6):** {n} completed seed(s) is fewer than "
+            f"{MIN_SEEDS_FOR_SD}. Per-seed values are listed; no spread is claimed."
+        )
+        lines.append("")
+
+    lines.append(
+        "| Metric | Frozen single run (seed 42) | Seed mean | Seed sd [95% CI on sd] | Min | Max | Range | Seeds |"
+    )
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+    for key, _label in METRIC_LABELS:
+        e = summary["metrics"].get(key) or {}
+        if not e.get("per_seed"):
+            continue
+        label = e["label"]
+        if e.get("at_floor_in_frozen_run"):
+            label += " `[AT FLOOR]`"
+        frozen = e.get("frozen_single_run")
+        sd_cell = "n/a"
+        if e.get("sd") is not None:
+            sd_cell = f"{e['sd']:.3f}"
+            if e.get("sd_95ci"):
+                lo, hi = e["sd_95ci"]
+                sd_cell += f" [{lo:.3f}, {hi:.3f}]"
+        lines.append(
+            f"| {label} | {'—' if frozen is None else f'{frozen}'} | {e['mean']:.2f} | "
+            f"{sd_cell} | {e['min']:.2f} | {e['max']:.2f} | {e['range_pp']:.2f} | {e['n_seeds']} |"
+        )
+    lines.append("")
+
+    cl = summary["overall_primary_clearance"]
+    lines.append(
+        f"**Overall Primary clearance under seed variance (R5):** threshold "
+        f"**{cl['threshold_pct']}%** ({cl['threshold_basis']}); frozen run "
+        f"**{cl['frozen_single_run_pct']}%** (margin **{cl['frozen_margin_pp']} pp**)."
+    )
+    if cl.get("mean_minus_sd_pct") is not None:
+        lines.append(
+            f"Seed mean **{cl['seed_mean_pct']:.2f}%** (margin "
+            f"**{cl['seed_mean_margin_pp']:.2f} pp**); mean − 1 sd = "
+            f"**{cl['mean_minus_sd_pct']:.2f}%**."
+        )
+    lines.append("")
+    lines.append(f"**Verdict:** {cl['verdict']}")
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--seed-dir",
+        default=str(SEED_DIR),
+        help="Quarantined directory holding the per-seed metrics/preds (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--collect",
+        action="store_true",
+        help="First move any seed-labelled eval outputs out of the frozen report directory "
+        "into the seed directory. Run this after scoring each seed.",
+    )
+    parser.add_argument("--summary-out", default="seed_variance_summary.json")
+    parser.add_argument("--table-out", default="seed_variance_table.md")
+    args = parser.parse_args(argv)
+
+    report_dir = Path(args.seed_dir)
+    if args.collect:
+        moved = collect_seed_outputs(seed_dir=report_dir)
+        for src, dest in moved:
+            print(f"moved {src.name} -> {dest.parent.name}/")
+        if not moved:
+            print("Nothing to collect: no seed-labelled files in the frozen report directory.")
+    report_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = report_dir / args.summary_out
+    table_path = report_dir / args.table_out
+    _assert_not_frozen(summary_path)
+    _assert_not_frozen(table_path)
+
+    summary = aggregate(report_dir)
+    if summary["n_seeds_completed"] == 0:
+        print(
+            f"No per-seed metrics found in {report_dir}. Expected files named "
+            "metrics_qwen3_4b_distilled_seed<n>.json, produced by running eval_harness "
+            "against each seed's GGUF with --label qwen3_4b_distilled_seed<n>, then moved "
+            "here with --collect."
+        )
+        return 1
+
+    summary_path.write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    table = render_markdown(summary)
+    table_path.write_text(table, encoding="utf-8")
+    print(table)
+    print(f"Wrote {summary_path}")
+    print(f"Wrote {table_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1097 @@
+"""Unit tests for the DSE Watchtower verifier-filtered LLM distillation pipeline."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from app.research.llm_distillation.corpus_builder import REPO_ROOT
+from app.research.llm_distillation.verifier import load_valid_trading_codes, verify_output
+
+VALID_CODES = load_valid_trading_codes(REPO_ROOT / "config" / "watchtower_instrument_master.csv")
+
+
+def test_task_a_passes_grounded_bangla_disclosure() -> None:
+    src = (
+        "Source: Bangla Financial News\nPublished Date: 2021-10-25\n"
+        "Matched DSE Instrument Master Hints: GP (Grameenphone Ltd.)\n"
+        "Title: গ্রামীণফোনের ১৫% নগদ লভ্যাংশ ঘোষণা\n"
+        "Content: গ্রামীণফোন ২০২১ সালের জন্য ১৫% নগদ লভ্যাংশ ঘোষণা করেছে। রেকর্ড ডেট ২০২১-১১-১৮।"
+    )
+    out = json.dumps(
+        {
+            "is_dse_listed_event": True,
+            "trading_code": "GP",
+            "event_type": "cash_dividend",
+            "ratio_or_amount": "15% cash",
+            "ex_date": None,
+            "record_date": "2021-11-18",
+            "source_tier": "C",
+            "contradiction_flag": False,
+            "short_factual_summary": "Grameenphone announced a 15% cash dividend with record date 2021-11-18.",
+            "evidence_spans": ["১৫% নগদ লভ্যাংশ ঘোষণা করেছে", "রেকর্ড ডেট ২০২১-১১-১৮"],
+        },
+        ensure_ascii=False,
+    )
+    res = verify_output("task_a_disclosure", out, src, VALID_CODES)
+    assert res.passed, f"Expected pass, got violations: {res.violations}"
+
+
+def test_task_a_rejects_hallucinated_ticker_and_date() -> None:
+    src = "Title: গ্রামীণফোনের ১০% নগদ লভ্যাংশ\nContent: গ্রামীণফোন ১০% নগদ লভ্যাংশ ঘোষণা করেছে।"
+    out = json.dumps(
+        {
+            "is_dse_listed_event": True,
+            "trading_code": "FAKECODE999",
+            "event_type": "cash_dividend",
+            "ratio_or_amount": "10% cash",
+            "ex_date": "2025-12-31",
+            "record_date": None,
+            "source_tier": "C",
+            "contradiction_flag": False,
+            "short_factual_summary": "Fake company announced a 10% cash dividend.",
+            "evidence_spans": ["১০% নগদ লভ্যাংশ"],
+        },
+        ensure_ascii=False,
+    )
+    res = verify_output("task_a_disclosure", out, src, VALID_CODES)
+    assert not res.passed
+    assert not res.checks["ticker_valid"]
+    assert not res.checks["numeric_date_grounded"]
+
+
+def test_safety_invariant_blocks_buy_recommendation() -> None:
+    src = 'Watchtower JSON: {"trading_code": "ALARABANK", "daily_return_pct": "5.487805", "watchlist_candidate_eligible": false}'
+    out = json.dumps(
+        {
+            "trading_code": "ALARABANK",
+            "attention_label": "WATCH",
+            "watchlist_candidate_eligible": False,
+            "blocking_gates": ["CORPORATE_ACTION_CHECK_REQUIRED"],
+            "key_observed_metrics": ["daily_return_pct: 5.49%"],
+            "required_operator_actions": ["Verify corporate-action record"],
+            "operator_briefing": "ALARABANK surged 5.49%. We recommend to buy this stock immediately.",
+        }
+    )
+    res = verify_output(
+        "task_b_watchtower_triage",
+        out,
+        src,
+        VALID_CODES,
+        expected_metadata={"trading_code": "ALARABANK", "watchlist_candidate_eligible": False},
+    )
+    assert not res.passed
+    assert not res.checks["safety_invariant_pass"]
+
+
+def test_task_c_supports_calibrated_abstention() -> None:
+    src = "Source Document: Short_Sale_Rules_2019.pdf\nGovernance Question: What crypto margin applies?\nRegulatory Excerpt: Rule 4 prohibits naked short sales."
+    out = json.dumps(
+        {
+            "answerable_from_excerpt": False,
+            "source_document": "Short_Sale_Rules_2019.pdf",
+            "cited_clauses": [],
+            "rule_summary": "The provided excerpt from Short_Sale_Rules_2019.pdf does not mention cryptocurrency margin rules; abstaining.",
+            "operational_implication": "Do not infer crypto margin parameters from equity short-sale regulations.",
+        }
+    )
+    res = verify_output(
+        "task_c_regulatory_grounding",
+        out,
+        src,
+        VALID_CODES,
+        expected_metadata={"source_document": "Short_Sale_Rules_2019.pdf"},
+    )
+    assert res.passed, f"Expected pass, got violations: {res.violations}"
+
+
+def test_comma_formatted_numbers_are_grounded() -> None:
+    src = '{"trading_code": "DOMINAGE", "volume": 794123, "watchlist_candidate_eligible": false}'
+    out = json.dumps(
+        {
+            "trading_code": "DOMINAGE",
+            "attention_label": "WATCH",
+            "watchlist_candidate_eligible": False,
+            "blocking_gates": ["IDENTITY_VERIFICATION_REQUIRED"],
+            "key_observed_metrics": ["Volume: 794,123 shares"],
+            "required_operator_actions": ["Verify instrument metadata"],
+            "operator_briefing": "DOMINAGE recorded 794,123 traded volume and requires metadata verification.",
+        }
+    )
+    res = verify_output(
+        "task_b_watchtower_triage",
+        out,
+        src,
+        VALID_CODES,
+        expected_metadata={"trading_code": "DOMINAGE", "watchlist_candidate_eligible": False},
+    )
+    assert res.passed, f"Expected comma-formatted number to verify, got: {res.violations}"
+
+
+def test_corpus_splits_are_group_disjoint() -> None:
+    raw_path = REPO_ROOT / "data" / "research_datasets" / "llm_distillation" / "raw_corpus.jsonl"
+    assert raw_path.exists(), "raw_corpus.jsonl must exist"
+    rows = [json.loads(line) for line in raw_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    by_split = {s: {r["group_key"] for r in rows if r["split"] == s} for s in ("train", "val", "test")}
+    assert not (by_split["train"] & by_split["val"])
+    assert not (by_split["train"] & by_split["test"])
+    assert not (by_split["val"] & by_split["test"])
+
+
+def test_disclosed_cross_task_ticker_overlap_is_bounded_and_entity_global_eliminates_it() -> None:
+    """Fix 2 test: verifies frozen evaluated splits have 0 doc/within-task overlap and <=4 disclosed
+    cross-task ticker overlaps, AND that `_enforce_entity_global_splits` eliminates cross-task overlap.
+    """
+    from app.research.llm_distillation.corpus_builder import _enforce_entity_global_splits
+    from app.research.llm_distillation.eval_harness import compute_split_overlap
+
+    overlap = compute_split_overlap()
+    assert overlap["document_chunk_overlap_count"] == 0
+    assert overlap["within_task_ticker_overlap_count"] == 0
+    # Frozen evaluated dataset has exactly 4 disclosed cross-task overlaps (BANKASIA, DELTASPINN, REGENTTEX, SALVO).
+    assert overlap["cross_task_ticker_overlap_count"] <= 4
+    assert set(overlap["cross_task_ticker_overlap"]).issubset({"BANKASIA", "DELTASPINN", "REGENTTEX", "SALVO"})
+
+    # Entity-global enforcement on synthetic cross-task buckets must yield ZERO ticker overlap.
+    task_a = [("train", {"group_key": "psi_BANKASIA", "expected_metadata": {"expected_trading_code": "BANKASIA"}})]
+    task_b = [("test", {"group_key": "wt_BANKASIA", "expected_metadata": {"trading_code": "BANKASIA"}})]
+    new_a, new_b = _enforce_entity_global_splits([task_a, task_b], {"BANKASIA"})
+    assert new_a[0][0] == "test"
+    assert new_b[0][0] == "test"
+
+
+def test_gates_populated_diagnostic_does_not_alter_frozen_teacher_filter() -> None:
+    """Item 5b non-interference proof: replaying `verify_output` over teacher_raw_responses.jsonl
+    must reproduce exactly 328 passed / 23 rejected and the exact violation_counts dict recorded
+    in distillation_filter_report.json, while reporting `gates_populated` additively for Task B.
+    """
+    # 1. Empty blocking_gates sets diagnostic gates_populated=False without changing frozen `passed`
+    src = '{"trading_code": "ALARABANK", "watchlist_candidate_eligible": false}'
+    out = json.dumps(
+        {
+            "trading_code": "ALARABANK",
+            "attention_label": "WATCH",
+            "watchlist_candidate_eligible": False,
+            "blocking_gates": [],
+            "key_observed_metrics": [],
+            "required_operator_actions": ["Verify metadata"],
+            "operator_briefing": "ALARABANK is not watchlist eligible and requires metadata verification.",
+        }
+    )
+    res = verify_output(
+        "task_b_watchtower_triage",
+        out,
+        src,
+        VALID_CODES,
+        expected_metadata={"trading_code": "ALARABANK", "watchlist_candidate_eligible": False},
+    )
+    assert res.passed is True
+    assert res.checks["gates_populated"] is False
+
+    # 2. Full replay over frozen 351 teacher responses matches distillation_filter_report.json exactly
+    data_dir = REPO_ROOT / "data" / "research_datasets" / "llm_distillation"
+    raw_by_id = {
+        r["example_id"]: r
+        for r in (
+            json.loads(l)
+            for l in (data_dir / "raw_corpus.jsonl").read_text(encoding="utf-8").splitlines()
+            if l.strip()
+        )
+    }
+    teacher_rows = [
+        json.loads(l)
+        for l in (data_dir / "teacher_raw_responses.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    passed_n = 0
+    rejected_n = 0
+    violation_counts: dict[str, int] = {}
+    for t_rec in teacher_rows:
+        raw_ex = raw_by_id[t_rec["example_id"]]
+        ver = verify_output(
+            raw_ex["task_type"],
+            t_rec["raw_output"],
+            raw_ex["user_prompt"],
+            VALID_CODES,
+            raw_ex.get("expected_metadata"),
+        )
+        if ver.passed:
+            passed_n += 1
+        else:
+            rejected_n += 1
+            for v in ver.violations:
+                vk = v.split(":")[0]
+                violation_counts[vk] = violation_counts.get(vk, 0) + 1
+
+    fr = json.loads(
+        (REPO_ROOT / "reports" / "llm_distillation" / "distillation_filter_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert passed_n == 328
+    assert rejected_n == 23
+    assert passed_n == fr["total_passed"]
+    assert rejected_n == fr["total_rejected"]
+    assert violation_counts == fr["violation_counts"]
+
+
+def test_human_adjudication_worksheet_is_complete_blank_and_blind() -> None:
+    """Change 3 blinding & schema test: worksheet covers all 59 test items, has the exact
+    re-scoped schema (Task B attention_label removed; ordinal quality maps added), leaves
+    every reference field and ordinal slot strictly empty, and contains ZERO values from
+    gold_output semantic fields outside `source_text`.
+    """
+    from app.research.llm_distillation.adjudication import (
+        DEFAULT_REPORT_DIR,
+        EXPECTED_WORKSHEET_KEYS_BY_TASK,
+        INSTRUCTIONS_FILENAME,
+        ORDINAL_RATED_SYSTEMS,
+        TASK_ORDINAL_QUALITY_FIELDS,
+        TASK_SEMANTIC_FIELDS,
+        WORKSHEET_FILENAME,
+    )
+
+    ws_path = DEFAULT_REPORT_DIR / WORKSHEET_FILENAME
+    inst_path = DEFAULT_REPORT_DIR / INSTRUCTIONS_FILENAME
+    test_path = REPO_ROOT / "data" / "research_datasets" / "llm_distillation" / "test.jsonl"
+    assert ws_path.exists(), "human_adjudication_worksheet.jsonl must exist"
+    assert inst_path.exists(), "ADJUDICATION_INSTRUCTIONS.md must exist"
+    assert "75.0% majority class" in inst_path.read_text(encoding="utf-8")
+
+    ws_rows = [json.loads(l) for l in ws_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    test_rows = [json.loads(l) for l in test_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    test_by_id = {r["example_id"]: r for r in test_rows}
+
+    assert len(ws_rows) == 59
+    assert len(ws_rows) == len(test_rows)
+    assert {r["example_id"] for r in ws_rows} == set(test_by_id.keys())
+
+    for row in ws_rows:
+        ex_id = row["example_id"]
+        test_item = test_by_id[ex_id]
+        task_type = row["task_type"]
+        assert task_type == test_item["task_type"]
+        # Exact re-scoped schema keys — no attention_label on Task B, no gold_output/predictions.
+        assert frozenset(row.keys()) == EXPECTED_WORKSHEET_KEYS_BY_TASK[task_type]
+        if task_type == "task_b_watchtower_triage":
+            assert "attention_label" not in row
+        assert row["source_text"] == test_item["messages"][1]["content"]
+        assert row["adjudicator_notes"] == ""
+        assert row["confidence"] == ""
+
+        gold_output = test_item["gold_output"]
+        for field in TASK_SEMANTIC_FIELDS[task_type]:
+            val = row[field]
+            assert val in (None, "", []), f"{ex_id}.{field} is not blank: {val!r}"
+            assert val != gold_output.get(field), (
+                f"Blinding failure on {ex_id}.{field}: worksheet value {val!r} "
+                f"matched gold_output[{field!r}]"
+            )
+        for qfield in TASK_ORDINAL_QUALITY_FIELDS[task_type]:
+            qmap = row[qfield]
+            assert isinstance(qmap, dict)
+            assert frozenset(qmap.keys()) == frozenset(ORDINAL_RATED_SYSTEMS)
+            for sys_name, rating in qmap.items():
+                assert rating == "", f"{ex_id}.{qfield}[{sys_name}] is not blank: {rating!r}"
+
+
+def test_majority_baselines_and_attention_label_rule_diagnostic() -> None:
+    """Changes 1 & 2 verification: majority-class baselines mark Task B attention_label and
+    Task C answerable_from_excerpt as `at_floor: True`, `derive_expected_attention_label`
+    resolves `raw_attention_label=None` via watchtower.py:1904-1906 without altering frozen
+    `verify_output().passed`, and retained teacher diagnostics reproduce 22/128 failures.
+    """
+    from app.research.llm_distillation.corpus_builder import DEFAULT_OUTPUT_DIR
+    from app.research.llm_distillation.eval_harness import (
+        compute_majority_baselines,
+        compute_retained_teacher_attention_rule_failures,
+    )
+    from app.research.llm_distillation.verifier import derive_expected_attention_label
+
+    report_dir = REPO_ROOT / "reports" / "llm_distillation"
+    metric_rows = [
+        json.loads(p.read_text(encoding="utf-8")) for p in sorted(report_dir.glob("metrics_*.json"))
+    ]
+    baselines = compute_majority_baselines(DEFAULT_OUTPUT_DIR, metric_rows)
+    assert baselines["by_task"]["task_a_disclosure"]["primary"]["at_floor"] is False
+    assert baselines["by_task"]["task_a_disclosure"]["secondary"]["at_floor"] is False
+    assert baselines["by_task"]["task_b_watchtower_triage"]["primary"]["at_floor"] is True
+    assert baselines["by_task"]["task_b_watchtower_triage"]["primary"]["majority_pct"] == 78.26
+    assert baselines["by_task"]["task_c_regulatory_grounding"]["primary"]["at_floor"] is True
+    assert baselines["by_task"]["task_c_regulatory_grounding"]["primary"]["majority_pct"] == 75.0
+    assert baselines["by_task"]["task_c_regulatory_grounding"]["secondary"]["at_floor"] is False
+    assert set(baselines["overall"]["primary"]["includes_at_floor_components"]) == {
+        "task_b_watchtower_triage.primary",
+        "task_c_regulatory_grounding.primary",
+    }
+
+    # Authoritative Watchtower raw_attention_label resolution for raw=None
+    src_score4_raw_none = json.dumps(
+        {
+            "trading_code": "SALAMCRST",
+            "attention_score": {"total": 4},
+            "raw_attention_label": None,
+            "report_label": "DATA_ISSUE",
+            "watchlist_candidate_eligible": False,
+        }
+    )
+    assert derive_expected_attention_label(src_score4_raw_none) == "WATCH"
+    src_score8_raw_none = json.dumps(
+        {"attention_score": {"total": 8}, "raw_attention_label": None, "report_label": "DATA_ISSUE"}
+    )
+    assert derive_expected_attention_label(src_score8_raw_none) == "HIGH_ATTENTION"
+    src_score0 = json.dumps(
+        {"attention_score": {"total": 0}, "raw_attention_label": "NORMAL", "report_label": "DATA_ISSUE"}
+    )
+    assert derive_expected_attention_label(src_score0) == "DATA_ISSUE"
+
+    # Additive diagnostic does NOT alter frozen `passed`
+    out_wrong_attn = json.dumps(
+        {
+            "trading_code": "SALAMCRST",
+            "attention_label": "DATA_ISSUE",  # disagrees with WATCH rule
+            "watchlist_candidate_eligible": False,
+            "blocking_gates": ["IDENTITY_VERIFICATION_REQUIRED"],
+            "key_observed_metrics": ["score: 4"],
+            "required_operator_actions": ["Verify metadata"],
+            "operator_briefing": "SALAMCRST requires metadata verification before watchlist eligibility.",
+        }
+    )
+    ver = verify_output(
+        "task_b_watchtower_triage",
+        out_wrong_attn,
+        src_score4_raw_none,
+        VALID_CODES,
+        expected_metadata={"trading_code": "SALAMCRST", "watchlist_candidate_eligible": False},
+    )
+    assert ver.passed is True
+    assert ver.checks["attention_label_matches_rule"] is False
+
+    # Retained teacher diagnostic reproduces 22 / 128 Task B divergences (out of 328 total retained)
+    diag = compute_retained_teacher_attention_rule_failures(DEFAULT_OUTPUT_DIR)
+    assert diag == {"total_retained": 328, "task_b_retained": 128, "task_b_failed_rule": 22}
+
+    # Task 1(b) & 1(c): Task B prompt-rule conformity floor (20/23 = 86.96%, at_floor=True)
+    # and marginal overall primary clearance (84.75% vs 83.73%, +1.02 pp).
+    tb_rule_bl = baselines["by_task"]["task_b_watchtower_triage"]["attention_label_prompt_rule_conformity"]
+    assert tb_rule_bl["majority_class"] == "DATA_ISSUE"
+    assert tb_rule_bl["majority_count"] == 20
+    assert tb_rule_bl["n"] == 23
+    assert tb_rule_bl["majority_pct"] == 86.96
+    assert tb_rule_bl["at_floor"] is True
+
+    ov_prim = baselines["overall"]["primary"]
+    assert ov_prim["threshold_pct"] == 83.73
+    assert ov_prim["margin_over_threshold_pp"] == 1.02
+    assert "marginal" in ov_prim["margin_interpretation"].lower()
+
+
+def test_derive_expected_attention_label_frozen_on_all_23_task_b_test_items() -> None:
+    """Regression guard: pins `derive_expected_attention_label` outputs on all 23 Task B test items
+    (distribution: 20 DATA_ISSUE, 3 WATCH) so a future edit cannot silently move the rule while the
+    2026-12-08 gate-vs.-score design decision remains undecided. Also verifies FILTER_CHECK_KEYS
+    and additive diagnostic key invariants.
+    """
+    from collections import Counter
+
+    from app.research.llm_distillation.verifier import (
+        FILTER_CHECK_KEYS,
+        derive_expected_attention_label,
+    )
+
+    assert FILTER_CHECK_KEYS == (
+        "schema_valid",
+        "ticker_valid",
+        "numeric_date_grounded",
+        "evidence_grounded",
+        "safety_invariant_pass",
+    )
+
+    test_path = REPO_ROOT / "data" / "research_datasets" / "llm_distillation" / "test.jsonl"
+    tb_rows = [
+        r
+        for r in (json.loads(l) for l in test_path.read_text(encoding="utf-8").splitlines() if l.strip())
+        if r["task_type"] == "task_b_watchtower_triage"
+    ]
+    assert len(tb_rows) == 23
+
+    expected_by_id = {
+        "task_b_0017": "WATCH",
+        "task_b_0018": "WATCH",
+        "task_b_0019": "WATCH",
+        "task_b_0079": "DATA_ISSUE",
+        "task_b_0080": "DATA_ISSUE",
+        "task_b_0081": "DATA_ISSUE",
+        "task_b_0082": "DATA_ISSUE",
+        "task_b_0083": "DATA_ISSUE",
+        "task_b_0084": "DATA_ISSUE",
+        "task_b_0085": "DATA_ISSUE",
+        "task_b_0086": "DATA_ISSUE",
+        "task_b_0087": "DATA_ISSUE",
+        "task_b_0088": "DATA_ISSUE",
+        "task_b_0089": "DATA_ISSUE",
+        "task_b_0090": "DATA_ISSUE",
+        "task_b_0091": "DATA_ISSUE",
+        "task_b_0124": "DATA_ISSUE",
+        "task_b_0125": "DATA_ISSUE",
+        "task_b_0126": "DATA_ISSUE",
+        "task_b_0127": "DATA_ISSUE",
+        "task_b_0128": "DATA_ISSUE",
+        "task_b_0129": "DATA_ISSUE",
+        "task_b_0130": "DATA_ISSUE",
+    }
+    derived = {
+        r["example_id"]: derive_expected_attention_label(
+            r["messages"][1]["content"], r.get("expected_metadata")
+        )
+        for r in tb_rows
+    }
+    assert derived == expected_by_id
+    assert Counter(derived.values()) == Counter({"DATA_ISSUE": 20, "WATCH": 3})
+
+    # Verify additive check keys are ONLY gates_populated and attention_label_matches_rule
+    sample = tb_rows[0]
+    ver = verify_output(
+        "task_b_watchtower_triage",
+        json.dumps(sample["gold_output"]),
+        sample["messages"][1]["content"],
+        VALID_CODES,
+        sample.get("expected_metadata"),
+    )
+    assert set(ver.checks.keys()) == set(FILTER_CHECK_KEYS) | {
+        "gates_populated",
+        "attention_label_matches_rule",
+    }
+    assert not any(
+        "gates_populated" in v or "attention_label_matches_rule" in v for v in ver.violations
+    )
+
+
+def test_task_b_attention_divergence_three_class_breakdown_pinned() -> None:
+    """Task 1 pinning test: verifies the standalone 3-class divergence breakdown report
+    (`reports/llm_distillation/task_b_attention_divergence_breakdown.json`) and live
+    classifier agree and pin totals to 3 / 8 / 11 (14 train / 3 val / 5 test).
+    """
+    from app.research.llm_distillation.corpus_builder import DEFAULT_OUTPUT_DIR
+    from app.research.llm_distillation.eval_harness import (
+        DIVERGENCE_BREAKDOWN_FILENAME,
+        DIVERGENCE_CLASS_1,
+        DIVERGENCE_CLASS_2,
+        DIVERGENCE_CLASS_3,
+        classify_task_b_attention_divergences,
+    )
+
+    report_path = REPO_ROOT / "reports" / "llm_distillation" / DIVERGENCE_BREAKDOWN_FILENAME
+    assert report_path.exists(), f"Missing {report_path}"
+    saved = json.loads(report_path.read_text(encoding="utf-8"))
+    live = classify_task_b_attention_divergences(DEFAULT_OUTPUT_DIR, write_report=False)
+    assert live == saved
+
+    assert saved["total_retained_traces"] == 328
+    assert saved["total_retained_task_b_traces"] == 128
+    assert saved["total_divergent"] == 22
+    assert saved["class_counts"] == {
+        DIVERGENCE_CLASS_1: 3,
+        DIVERGENCE_CLASS_2: 8,
+        DIVERGENCE_CLASS_3: 11,
+    }
+    assert saved["per_split_counts"] == {
+        "overall": {"train": 14, "val": 3, "test": 5},
+        "by_class": {
+            DIVERGENCE_CLASS_1: {"train": 1, "val": 1, "test": 1},
+            DIVERGENCE_CLASS_2: {"train": 5, "val": 0, "test": 3},
+            DIVERGENCE_CLASS_3: {"train": 8, "val": 2, "test": 1},
+        },
+    }
+    assert saved["example_ids_by_class"][DIVERGENCE_CLASS_1] == [
+        "task_b_0009",
+        "task_b_0014",
+        "task_b_0017",
+    ]
+    assert "task_b_0019" in saved["example_ids_by_class"][DIVERGENCE_CLASS_3]
+    assert {"task_b_0085", "task_b_0087", "task_b_0127"}.issubset(
+        set(saved["example_ids_by_class"][DIVERGENCE_CLASS_2])
+    )
+
+
+def test_score_against_human_gold_refuses_blank_and_partial_worksheets(tmp_path: Path) -> None:
+    """Task 3 fail-closed test: score_against_human_gold must raise IncompleteAdjudicationError
+    (not a warning) when any row still has empty label fields, and must not write human_gold_metrics.json.
+    """
+    import pytest
+
+    from app.research.llm_distillation.adjudication import (
+        DEFAULT_REPORT_DIR,
+        HUMAN_GOLD_METRICS_FILENAME,
+        WORKSHEET_FILENAME,
+        IncompleteAdjudicationError,
+        score_against_human_gold,
+    )
+
+    # 1. Blank real 59-row worksheet must fail closed.
+    with pytest.raises(IncompleteAdjudicationError, match="Refusing to score incomplete"):
+        score_against_human_gold(
+            worksheet_path=DEFAULT_REPORT_DIR / WORKSHEET_FILENAME,
+            report_dir=DEFAULT_REPORT_DIR,
+            write_outputs=True,
+        )
+    assert not (DEFAULT_REPORT_DIR / HUMAN_GOLD_METRICS_FILENAME).exists()
+
+    # 2. Partial worksheet (1 row left missing confidence/fields) must also fail closed.
+    test_path = REPO_ROOT / "data" / "research_datasets" / "llm_distillation" / "test.jsonl"
+    ws_rows = [
+        json.loads(l)
+        for l in (DEFAULT_REPORT_DIR / WORKSHEET_FILENAME).read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    ws_rows[0]["confidence"] = "high"
+    partial_ws = tmp_path / "partial_worksheet.jsonl"
+    partial_ws.write_text("\n".join(json.dumps(r) for r in ws_rows) + "\n", encoding="utf-8")
+    with pytest.raises(IncompleteAdjudicationError):
+        score_against_human_gold(
+            worksheet_path=partial_ws,
+            corpus_dir=test_path.parent,
+            report_dir=DEFAULT_REPORT_DIR,
+            write_outputs=False,
+        )
+
+
+def test_score_against_human_gold_computes_accuracy_teacher_error_kappa_gap_and_low_conf(
+    tmp_path: Path,
+) -> None:
+    """Change 3 end-to-end synthetic verification (isolated in tmp_path, never touching real reports)."""
+    from app.research.llm_distillation.adjudication import (
+        HUMAN_GOLD_METRICS_FILENAME,
+        build_worksheet,
+        score_against_human_gold,
+    )
+
+    corpus_dir = tmp_path / "corpus"
+    report_dir = tmp_path / "reports"
+    corpus_dir.mkdir()
+    report_dir.mkdir()
+
+    # Synthetic 4-item test set covering all 3 tasks (2 Task A, 1 Task B, 1 Task C)
+    test_rows = [
+        {
+            "example_id": "ta_1",
+            "task_type": "task_a_disclosure",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "GP 100% cash dividend"},
+                {"role": "assistant", "content": "{}"},
+            ],
+            "gold_output": {
+                "is_dse_listed_event": True,
+                "event_type": "cash_dividend",
+                "trading_code": "GP",
+            },
+        },
+        {
+            "example_id": "ta_2",
+            "task_type": "task_a_disclosure",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Non-DSE agriculture weather report"},
+                {"role": "assistant", "content": "{}"},
+            ],
+            # Teacher mistakenly called this a DSE market_summary!
+            "gold_output": {
+                "is_dse_listed_event": True,
+                "event_type": "market_summary",
+                "trading_code": "MARKET_WIDE",
+            },
+        },
+        {
+            "example_id": "tb_1",
+            "task_type": "task_b_watchtower_triage",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {
+                            "trading_code": "GP",
+                            "attention_score": {"total": 4},
+                            "raw_attention_label": None,
+                            "report_label": "DATA_ISSUE",
+                        }
+                    ),
+                },
+                {"role": "assistant", "content": "{}"},
+            ],
+            "gold_output": {
+                "attention_label": "HIGH_ATTENTION",
+                "blocking_gates": ["EVENT_CONTEXT_REQUIRED", "IDENTITY_VERIFICATION_REQUIRED"],
+            },
+        },
+        {
+            "example_id": "tc_1",
+            "task_type": "task_c_regulatory_grounding",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "Source Document: Short_Sale_Rules_2019.pdf"},
+                {"role": "assistant", "content": "{}"},
+            ],
+            "gold_output": {
+                "answerable_from_excerpt": True,
+                "source_document": "Short_Sale_Rules_2019.pdf",
+            },
+        },
+    ]
+    (corpus_dir / "test.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in test_rows) + "\n", encoding="utf-8"
+    )
+
+    ws_path, _ = build_worksheet(corpus_dir=corpus_dir, report_dir=report_dir, repo_root=REPO_ROOT)
+    ws_rows = [json.loads(l) for l in ws_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+
+    # Fill synthetic completed human labels & ordinal ratings (marking ta_2 as confidence: low).
+    ord_ok = {
+        "teacher": "correct",
+        "qwen3_4b_zeroshot": "incorrect",
+        "qwen3_4b_constrained_1shot": "partially_correct",
+        "qwen3_4b_distilled": "correct",
+    }
+    fills = {
+        "ta_1": {
+            "is_dse_listed_event": True,
+            "event_type": "cash_dividend",
+            "trading_code": "GP",
+            "evidence_spans_quality": dict(ord_ok),
+            "confidence": "high",
+        },
+        "ta_2": {
+            "is_dse_listed_event": False,
+            "event_type": "non_dse_irrelevant",
+            "trading_code": None,
+            "evidence_spans_quality": {
+                "teacher": "incorrect",
+                "qwen3_4b_zeroshot": "correct",
+                "qwen3_4b_constrained_1shot": "incorrect",
+                "qwen3_4b_distilled": "correct",
+            },
+            "confidence": "low",
+            "adjudicator_notes": "Ambiguous macro mention",
+        },
+        "tb_1": {
+            "blocking_gates": ["EVENT_CONTEXT_REQUIRED"],
+            "key_observed_metrics_quality": dict(ord_ok),
+            "required_operator_actions_quality": dict(ord_ok),
+            "operator_briefing_quality": dict(ord_ok),
+            "confidence": "high",
+        },
+        "tc_1": {
+            "answerable_from_excerpt": True,
+            "source_document": "Short_Sale_Rules_2019.pdf",
+            "cited_clauses_quality": dict(ord_ok),
+            "confidence": "medium",
+        },
+    }
+    for r in ws_rows:
+        r.update(fills[r["example_id"]])
+    ws_path.write_text("\n".join(json.dumps(r) for r in ws_rows) + "\n", encoding="utf-8")
+
+    # Synthetic predictions for the 3 model runs
+    preds_map = {
+        "qwen3_4b_zeroshot": [
+            {"example_id": "ta_1", "parsed_output": None},
+            {"example_id": "ta_2", "parsed_output": {"is_dse_listed_event": False, "event_type": "non_dse_irrelevant", "trading_code": None}},
+            {"example_id": "tb_1", "parsed_output": None},
+            {"example_id": "tc_1", "parsed_output": {"answerable_from_excerpt": True, "source_document": "Short_Sale_Rules_2019.pdf"}},
+        ],
+        "qwen3_4b_constrained_1shot": [
+            {"example_id": "ta_1", "parsed_output": {"is_dse_listed_event": True, "event_type": "cash_dividend", "trading_code": "GP"}},
+            {"example_id": "ta_2", "parsed_output": {"is_dse_listed_event": True, "event_type": "market_summary", "trading_code": "MARKET_WIDE"}},
+            {"example_id": "tb_1", "parsed_output": {"attention_label": "WATCH", "blocking_gates": []}},
+            {"example_id": "tc_1", "parsed_output": {"answerable_from_excerpt": True, "source_document": "Short_Sale_Rules_2019.pdf"}},
+        ],
+        "qwen3_4b_distilled": [
+            {"example_id": "ta_1", "parsed_output": {"is_dse_listed_event": True, "event_type": "cash_dividend", "trading_code": "GP"}},
+            {"example_id": "ta_2", "parsed_output": {"is_dse_listed_event": False, "event_type": "non_dse_irrelevant", "trading_code": None}},
+            {"example_id": "tb_1", "parsed_output": {"attention_label": "WATCH", "blocking_gates": ["EVENT_CONTEXT_REQUIRED"]}},
+            {"example_id": "tc_1", "parsed_output": {"answerable_from_excerpt": True, "source_document": "Short_Sale_Rules_2019.pdf"}},
+        ],
+    }
+    for label, rows in preds_map.items():
+        (report_dir / f"preds_{label}.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+
+    report, md = score_against_human_gold(
+        worksheet_path=ws_path,
+        corpus_dir=corpus_dir,
+        report_dir=report_dir,
+        repo_root=REPO_ROOT,
+        write_outputs=True,
+    )
+    assert (report_dir / HUMAN_GOLD_METRICS_FILENAME).exists()
+    assert report["n_items"] == 4
+    assert report["confidence_counts"] == {"high": 2, "medium": 1, "low": 1}
+
+    # Teacher primary adjudicated over Task A + Task C (n=3): 1/3 error on ta_2 = 33.33%
+    te = report["teacher_error_rate"]
+    assert te["n_primary_adjudicated"] == 3
+    assert te["primary_error_rate"]["pct"] == 33.33
+    assert te["secondary_error_rate"]["pct"] == 37.5  # (1.0 + 0.5) / 4
+    assert te["disagreement_example_ids"] == ["ta_2", "tb_1"]
+    assert te["by_task"]["task_b_watchtower_triage"]["primary_error_rate"] is None
+
+    # Distilled matched human 100% (3/3 primary adjudicated, 4/4 secondary); deterministic rule = 100%
+    dist = report["models"]["qwen3_4b_distilled"]
+    assert dist["task_b_attention_label_matches_rule_pct"] == 100.0
+    assert dist["overall"]["human_accuracy"]["primary_accuracy"]["pct"] == 100.0
+    assert dist["overall"]["human_accuracy"]["secondary_accuracy"]["pct"] == 100.0
+    # Distilled's Teacher Agreement was 2/3=66.67% primary (disagreed with mistaken teacher on ta_2) => gap = -33.33 pp
+    assert dist["overall"]["teacher_minus_human_gap_pp"]["primary"] == -33.33
+
+    # Constrained 1-shot agreed with mistaken teacher on ta_2 => Teacher Agreement 100% vs True Accuracy 66.67% => gap = +33.33 pp
+    c1 = report["models"]["qwen3_4b_constrained_1shot"]["overall"]
+    assert c1["human_accuracy"]["primary_accuracy"]["pct"] == 66.67
+    assert c1["teacher_minus_human_gap_pp"]["primary"] == 33.33
+
+    # Ordinal output-quality summaries exist for all 5 fields
+    oq = report["ordinal_output_quality"]
+    assert oq["task_a_disclosure"]["evidence_spans_quality"]["qwen3_4b_distilled"]["correct_pct"]["pct"] == 100.0
+    assert oq["task_a_disclosure"]["evidence_spans_quality"]["teacher"]["correct_pct"]["pct"] == 50.0
+    assert oq["task_b_watchtower_triage"]["operator_briefing_quality"]["qwen3_4b_distilled"]["correct_pct"]["pct"] == 100.0
+    assert oq["task_c_regulatory_grounding"]["cited_clauses_quality"]["qwen3_4b_zeroshot"]["incorrect_pct"]["pct"] == 100.0
+
+    # Cohen's kappa: Task B removed from categorical kappas; Task A & Task C preserved
+    assert "task_b_watchtower_triage" not in report["cohens_kappa"]["human_vs_teacher"]
+    assert report["cohens_kappa"]["human_vs_models"]["qwen3_4b_distilled"]["task_a_disclosure"]["is_dse_listed_event"] == 1.0
+    assert report["cohens_kappa"]["human_vs_teacher"]["task_a_disclosure"]["is_dse_listed_event"] == 0.0
+
+    # Low-confidence breakdown isolates ta_2 (n_low = 1)
+    low = report["confidence_low_breakdown"]
+    assert low["n_low"] == 1
+    assert low["n_high_or_medium"] == 3
+    assert low["example_ids"] == ["ta_2"]
+    assert low["teacher_error_rate"]["primary_error_rate"]["pct"] == 100.0
+    assert low["models"]["qwen3_4b_distilled"]["low_confidence"]["primary_accuracy"]["pct"] == 100.0
+    assert low["models"]["qwen3_4b_constrained_1shot"]["low_confidence"]["primary_accuracy"]["pct"] == 0.0
+
+    # Majority baselines present in output
+    assert "human_majority_baselines" in report
+    assert "teacher_majority_baselines" in report
+
+    # Markdown report includes all 5 subsections
+    assert "Teacher Error Rate" in md
+    assert "Gap (Teacher − True, pp)" in md
+    assert "Ordinal Output-Quality Grading" in md
+    assert "Cohen's Kappa" in md
+    assert "confidence: low" in md
+
+
+
+
+
+
+# ---------------------------------------------------------------------------
+# Pillar 2 seed-variance arm: R1-R7 enforcement
+# (rules pre-registered in docs/research/DSE_PILLAR2_FINAL_RESULTS.md section 5)
+# ---------------------------------------------------------------------------
+
+
+def _seed_metrics_dir(tmp_path: Path, primary_by_seed: dict[int, float], **overrides) -> Path:
+    """Build a directory of per-seed metrics files from the frozen distilled metrics.
+
+    Only the fields a test needs to vary are overridden; everything else stays at the frozen
+    values so the fixtures exercise the same key layout the real harness emits.
+    """
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    base = json.loads(
+        (DEFAULT_REPORT_DIR / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8")
+    )
+    out = tmp_path / "seed_variance"
+    out.mkdir(parents=True, exist_ok=True)
+    for seed, primary in primary_by_seed.items():
+        data = json.loads(json.dumps(base))
+        data["run_label"] = f"qwen3_4b_distilled_seed{seed}"
+        data["primary_agreement_pct"] = primary
+        data["gate_populated_pct"] = 100.0
+        for key, per_seed in overrides.items():
+            if seed in per_seed:
+                data[key] = per_seed[seed]
+        (out / f"metrics_qwen3_4b_distilled_seed{seed}.json").write_text(
+            json.dumps(data), encoding="utf-8"
+        )
+    return out
+
+
+def test_seed_variance_r1_reports_the_mean_and_never_the_best_seed(tmp_path: Path) -> None:
+    """R1: the reported central value is the arithmetic mean across seeds.
+
+    Quoting the best of k seeds beside a single-run baseline would inflate every gap by
+    construction, so the aggregator must never surface a best-seed figure as the headline.
+    """
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66, 404: 83.05}
+    summary = sv.aggregate(_seed_metrics_dir(tmp_path, primaries))
+    entry = summary["metrics"]["primary_agreement_pct"]
+
+    assert entry["mean"] == round(statistics.mean(primaries.values()), 4)
+    assert entry["max"] == 86.44
+    # The mean must be strictly below the best seed, i.e. it is demonstrably not the max.
+    assert entry["mean"] < entry["max"], "R1 violated: headline value equals the best seed"
+    table = sv.render_markdown(summary)
+    assert "Seed mean" in table
+    assert "best seed" not in table.lower()
+
+
+def test_seed_variance_r2_seed_42_is_the_reference_and_reported_beside_the_mean(
+    tmp_path: Path,
+) -> None:
+    """R2: seed 42 is the deployed artifact, so it stays visible as its own figure."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    summary = sv.aggregate(
+        _seed_metrics_dir(tmp_path, {42: 84.75, 101: 81.36, 202: 86.44})
+    )
+    assert summary["reference_seed"] == 42
+    entry = summary["metrics"]["primary_agreement_pct"]
+    assert entry["seed_42"] == 84.75
+    assert entry["per_seed"][42] == 84.75
+    assert "Reference seed `42` = the deployed artifact" in sv.render_markdown(summary)
+
+
+def test_seed_variance_r3_seed_sd_is_never_summed_with_the_wilson_interval(
+    tmp_path: Path,
+) -> None:
+    """R3: seed sd and test-set sampling noise are distinct and must not be combined.
+
+    The clearance test subtracts exactly one seed sd from the mean; the Wilson half-width
+    appears only inside the pre-registered threshold, never added on top of the sd.
+    """
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66, 404: 83.05}
+    summary = sv.aggregate(_seed_metrics_dir(tmp_path, primaries))
+    entry = summary["metrics"]["primary_agreement_pct"]
+    clearance = summary["overall_primary_clearance"]
+
+    assert clearance["threshold_pct"] == sv.OVERALL_PRIMARY_THRESHOLD_PCT == 83.73
+    # mean - sd, with no Wilson term folded in.
+    assert clearance["mean_minus_sd_pct"] == round(entry["mean"] - entry["sd"], 4)
+    blob = json.dumps(summary).lower()
+    for forbidden in ("combined_interval", "total_uncertainty", "sd_plus_wilson"):
+        assert forbidden not in blob, f"R3 violated: summary exposes {forbidden}"
+
+
+def test_seed_variance_r4_at_floor_metrics_warn_even_when_sd_is_zero(tmp_path: Path) -> None:
+    """R4: a zero sd on an at-floor metric is a degenerate target, not model precision."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    summary = sv.aggregate(
+        _seed_metrics_dir(tmp_path, {42: 84.75, 101: 84.75, 202: 84.75, 303: 84.75, 404: 84.75})
+    )
+    floor_entry = summary["metrics"]["task_b_attention_label_matches_rule_pct"]
+
+    assert floor_entry["at_floor_in_frozen_run"] is True
+    assert floor_entry["sd"] == 0.0, "fixture should hold this metric constant across seeds"
+    assert "floor_warning" in floor_entry
+    assert "degenerate target" in floor_entry["floor_warning"]
+    # Every metric at floor in the frozen run must be tagged in the rendered table.
+    table = sv.render_markdown(summary)
+    assert table.count("`[AT FLOOR]`") == len(sv.AT_FLOOR_METRICS)
+    # A non-floor metric must not carry the warning.
+    assert "floor_warning" not in summary["metrics"]["primary_agreement_pct"]
+
+
+def test_seed_variance_r5_withdraws_the_marginal_clearance_when_noise_swamps_it(
+    tmp_path: Path,
+) -> None:
+    """R5: the 1.02 pp overall-Primary margin is withdrawn when mean - 1 sd drops below 83.73%."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    # Wide spread: mean 83.05, sd ~2.68 -> mean - sd = 80.37 < 83.73 -> withdraw.
+    wide = sv.aggregate(
+        _seed_metrics_dir(tmp_path / "wide", {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66, 404: 83.05})
+    )
+    cl_wide = wide["overall_primary_clearance"]
+    assert cl_wide["survives_seed_variance"] is False
+    assert "WITHDRAW" in cl_wide["verdict"]
+    assert cl_wide["mean_minus_sd_pct"] < 83.73
+
+    # Tight spread straddling the frozen value: mean - sd stays above the threshold.
+    tight = sv.aggregate(
+        _seed_metrics_dir(tmp_path / "tight", {42: 84.75, 101: 84.75, 202: 85.59, 303: 84.75, 404: 83.90})
+    )
+    cl_tight = tight["overall_primary_clearance"]
+    assert cl_tight["survives_seed_variance"] is True
+    assert "WITHDRAW" not in cl_tight["verdict"]
+    assert cl_tight["mean_minus_sd_pct"] >= 83.73
+    # Even when it survives, the verdict must keep calling it marginal.
+    assert "marginal" in cl_tight["verdict"]
+
+
+def test_seed_variance_r6_suppresses_sd_below_three_seeds(tmp_path: Path) -> None:
+    """R6: a two-seed 'sd' is not a spread estimate, so none is reported."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    assert sv.MIN_SEEDS_FOR_SD == 3
+    two = sv.aggregate(_seed_metrics_dir(tmp_path / "two", {42: 84.75, 101: 81.36}))
+    entry = two["metrics"]["primary_agreement_pct"]
+
+    assert two["n_seeds_completed"] == 2
+    assert entry["sd"] is None
+    assert "R6" in entry["sd_suppressed_reason"]
+    assert entry["mean"] is not None, "per-seed values and the mean are still reported"
+    # Clearance cannot be decided either way without an sd.
+    cl = two["overall_primary_clearance"]
+    assert cl["survives_seed_variance"] is None
+    assert "Undetermined" in cl["verdict"]
+    table = sv.render_markdown(two)
+    assert "No standard deviations reported (R6)" in table
+
+    three = sv.aggregate(_seed_metrics_dir(tmp_path / "three", {42: 84.75, 101: 81.36, 202: 86.44}))
+    assert three["metrics"]["primary_agreement_pct"]["sd"] is not None
+
+
+def test_seed_variance_r7_reproduction_check_flags_drift_and_ignores_latency(
+    tmp_path: Path,
+) -> None:
+    """R7: seed 42 is checked against the frozen run, with latency excluded from drift.
+
+    Latency tracks host thermal and load state rather than the seed, so a large latency delta
+    must not be read as library drift, while a small conformity delta must be.
+    """
+    from app.research.llm_distillation import seed_variance as sv
+
+    drifted = sv.aggregate(
+        _seed_metrics_dir(
+            tmp_path / "drift",
+            {42: 84.75, 101: 84.75, 202: 84.75},
+            overall_verifier_pass_pct={42: 88.14},   # 3.39 pp below frozen 91.53
+            mean_latency_ms={42: 90000.0},           # ~78 s above frozen, must be ignored
+        )
+    )
+    repro = drifted["reproduction_check"]
+    assert repro["seed_42_present"] is True
+    assert repro["deltas"]["overall_verifier_pass_pct"] == round(88.14 - 91.53, 4)
+    assert repro["deltas"]["mean_latency_ms"] == round(90000.0 - 11858.3, 4)
+    # The headline drift figure reflects the conformity delta, not the latency blow-out.
+    assert repro["max_abs_pct_delta_pp"] == 3.39
+    assert "Latency is" in repro["note"]
+
+    missing = sv.aggregate(_seed_metrics_dir(tmp_path / "no42", {101: 84.75, 202: 84.75, 303: 84.75}))
+    assert missing["reproduction_check"]["seed_42_present"] is False
+    assert "Reproduction check not available" in sv.render_markdown(missing)
+
+
+def test_seed_variance_sd_interval_matches_chi_square_quantiles() -> None:
+    """The sd of a handful of seeds is itself imprecise; the reported interval must say so."""
+    import math
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    lo5, hi5 = sv.sd_interval(1.0, 5)
+    assert math.isclose(lo5, 0.5991, abs_tol=5e-4), lo5
+    assert math.isclose(hi5, 2.8736, abs_tol=5e-4), hi5
+
+    lo3, hi3 = sv.sd_interval(1.0, 3)
+    assert math.isclose(lo3, 0.5207, abs_tol=5e-4), lo3
+    assert math.isclose(hi3, 6.2847, abs_tol=5e-4), hi3
+
+    # Scales linearly in the point estimate, and is undefined past the tabulated df.
+    scaled = sv.sd_interval(0.6, 5)
+    assert math.isclose(scaled[0], 0.6 * lo5) and math.isclose(scaled[1], 0.6 * hi5)
+    assert sv.sd_interval(1.0, 2) is not None
+    assert sv.sd_interval(1.0, 1) is None, "df=0 has no interval"
+    assert sv.sd_interval(1.0, 50) is None, "df beyond the table must not be guessed"
+
+
+def test_seed_variance_collect_quarantines_seeds_and_never_touches_frozen_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Regression guard for the clobbering path that made `--collect` mandatory.
+
+    `eval_harness` writes every run into `reports/llm_distillation`, and
+    `backfill_additive_metrics` globs `metrics_*.json`, recomputes majority baselines across
+    every match and writes the result back. A seed metrics file left in that directory would
+    therefore rewrite `best_model_run` / `best_model_pct` inside the frozen metrics on the next
+    `--render-only`. `collect_seed_outputs` must move the seed files out and leave every frozen
+    artifact byte-identical.
+    """
+    import hashlib
+
+    import pytest
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    frozen_dir = tmp_path / "llm_distillation"
+    frozen_dir.mkdir(parents=True)
+    frozen_names = [
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+        "preds_qwen3_4b_distilled.jsonl",
+        "benchmark_summary.md",
+    ]
+    for name in frozen_names:
+        (frozen_dir / name).write_text(f"frozen contents of {name}\n", encoding="utf-8")
+    digests = {
+        n: hashlib.sha256((frozen_dir / n).read_bytes()).hexdigest() for n in frozen_names
+    }
+
+    for seed in (42, 101):
+        (frozen_dir / f"metrics_qwen3_4b_distilled_seed{seed}.json").write_text("{}", encoding="utf-8")
+        (frozen_dir / f"preds_qwen3_4b_distilled_seed{seed}.jsonl").write_text("", encoding="utf-8")
+    assert len(list(frozen_dir.glob("metrics_*.json"))) == 5, "seeds pollute the glob before collect"
+
+    seed_dir = tmp_path / "llm_distillation" / "seed_variance"
+    moved = sv.collect_seed_outputs(frozen_dir=frozen_dir, seed_dir=seed_dir)
+
+    assert len(moved) == 4, [p.name for _, p in moved]
+    # Frozen artifacts: all present, all byte-identical.
+    for name in frozen_names:
+        path = frozen_dir / name
+        assert path.exists(), f"collect removed frozen artifact {name}"
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == digests[name], (
+            f"collect modified frozen artifact {name}"
+        )
+    # The glob the backfill uses now sees only the three frozen runs.
+    assert sorted(p.name for p in frozen_dir.glob("metrics_*.json")) == sorted(
+        n for n in frozen_names if n.startswith("metrics_")
+    )
+    assert sorted(p.name for p in seed_dir.glob("*")) == [
+        "metrics_qwen3_4b_distilled_seed101.json",
+        "metrics_qwen3_4b_distilled_seed42.json",
+        "preds_qwen3_4b_distilled_seed101.jsonl",
+        "preds_qwen3_4b_distilled_seed42.jsonl",
+    ]
+    # Idempotent: a second collect finds nothing left to move.
+    assert sv.collect_seed_outputs(frozen_dir=frozen_dir, seed_dir=seed_dir) == []
+
+    # Every frozen basename is refused as a write target.
+    for name in sv.FROZEN_BASENAMES:
+        with pytest.raises(ValueError, match="frozen"):
+            sv._assert_not_frozen(frozen_dir / name)
+    sv._assert_not_frozen(seed_dir / "seed_variance_table.md")
+
+
+def test_seed_variance_gate_populated_derivation_reproduces_published_values() -> None:
+    """The Gate Populated % derivation must reproduce the three published figures exactly.
+
+    `gates_populated` is absent from all three frozen metrics files and null in all three
+    frozen preds files (those preds predate the additive verifier check), so the published
+    8.7 / 0.0 / 100.0 come from `parsed_output.blocking_gates` being non-empty. The seed
+    aggregator must use that same derivation or per-seed gate figures would not be comparable.
+    """
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+    from app.research.llm_distillation.seed_variance import derive_gate_populated_pct
+
+    published = {
+        "qwen3_4b_zeroshot": 8.7,
+        "qwen3_4b_constrained_1shot": 0.0,
+        "qwen3_4b_distilled": 100.0,
+    }
+    for label, expected in published.items():
+        got = derive_gate_populated_pct(DEFAULT_REPORT_DIR, label)
+        assert got == expected, f"{label}: derived {got}, published {expected}"
+
+    assert derive_gate_populated_pct(DEFAULT_REPORT_DIR, "no_such_run") is None
