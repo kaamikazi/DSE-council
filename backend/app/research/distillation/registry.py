@@ -66,6 +66,64 @@ def trial_count() -> int:
     return sum(1 for line in LEDGER.read_text(encoding="utf-8").splitlines() if line.strip())
 
 
+# Outcomes that refit an already-declared configuration rather than trying a new one.
+ROBUSTNESS_OUTCOME_PREFIX = "robustness_"
+
+# Outcomes that are analysis of an already-selected model, not a search for one.
+#
+# `attribution_analysis` regresses a fixed forecaster's output on control portfolios to
+# ask what the edge IS. It fits no forecaster and offers no alternative to prefer, so it
+# creates no opportunity to select a flattering configuration — which is the only thing
+# the Deflated Sharpe Ratio's trial count is meant to penalise.
+NON_SELECTION_OUTCOMES = frozenset({"attribution_analysis", "holdout_final_evaluation"})
+
+# For contrast, these ARE selection trials and must keep counting:
+#   walk_forward_complete  - fits a candidate forecaster and compares it to others
+#   policy_sweep_cell      - six policy cells from which the best was chosen
+
+
+def is_selection_trial(entry: dict[str, Any]) -> bool:
+    outcome = str(entry.get("outcome", ""))
+    if outcome.startswith(ROBUSTNESS_OUTCOME_PREFIX):
+        return False
+    return outcome not in NON_SELECTION_OUTCOMES
+
+
+def selection_trial_count() -> int:
+    """Configurations tried, which is what the Deflated Sharpe Ratio is deflated by.
+
+    `deflated_sharpe` asks for "the honest count of every CONFIGURATION fitted". Three
+    kinds of ledger entry are not that:
+
+    - A robustness refit (`robustness_*`) re-estimates a FIXED configuration over many
+      resamples or sensitivity filters. 28 CPCV paths are 28 fits of one configuration,
+      not 28 chances to find a flattering one.
+    - An attribution regression (`attribution_analysis`) explains an already-selected
+      model and fits no forecaster.
+    - A single pre-registered holdout evaluation (`holdout_final_evaluation`) fits
+      nothing new and offers no alternative configuration to prefer; it is the terminal
+      out-of-sample test, not a search step.
+
+    Counting any of these three would penalise diligence or terminal testing: a researcher
+    who checks their work harder or runs the pre-registered holdout would report a worse
+    DSR than one who did not, which inverts the statistic's purpose. Every run is still
+    recorded, because an unrecorded run is a protocol violation; the classification lives
+    here rather than in the ledger, which is append-only.
+
+    **Trial basis reconciliation (preserves published figures rather than moving them):**
+    - Through the **Phase 1b era**, genuine selections stood at **36** (24 Phase 1
+      `walk_forward_complete` + 12 `policy_sweep_cell`), which is the exact `n_trials`
+      basis for the published Phase 1b DSR of `0.0063`.
+    - Across the **current 62-entry ledger** (after Phase 3 LUPI and the Phase 4 Random
+      Forest control), genuine selections stand at **46** = 26 `walk_forward_complete`
+      + 12 `policy_sweep_cell` + 8 `phase3_walk_forward`. This reconciles exactly with
+      `final_holdout_report.json`'s `selection_trials_basis = 46` and
+      `dsr_60_45.n_trials = 46`, so excluding `holdout_final_evaluation` preserves the
+      published holdout DSR basis rather than inflating it to 47.
+    """
+    return sum(1 for entry in load() if is_selection_trial(entry))
+
+
 def record(
     *,
     experiment_id: str,

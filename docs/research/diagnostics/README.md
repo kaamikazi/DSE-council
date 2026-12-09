@@ -23,6 +23,7 @@ explicit rank transforms rather than `pandas.corr(method="spearman")`.
 | `07_diag_power_bands_disagreement.py` | Next-session executability, independent-period counts and required effect sizes, signal-disagreement diagnostics. **Its return-cluster counts near round percentages are superseded by `08`/`09`** — see the correction note below | §3.6, §5 RQ4, §6 |
 | `08_measure_circuit_bands.py` | The daily price limit as a step function of prior close (10% / 8.75% / 7.50% / 6.25%), year-by-year limit stability, zero-return and locked-day shares, floor-period asymmetry | §3.6 |
 | `09_tick_size_vs_band.py` | Tick-size test: shows the return cluster near ±2.00% is the 0.10 BDT price grid, not a circuit tier | §3.6 correction |
+| `14_survivorship_bound.py` | Falsifies the 1999–2025 file as delisting evidence (80% of apparent delistings fall in December; 4 of 5 testable names keep trading for 549–1,001 sessions afterwards), then bounds the exposure that *is* measurable from the adjusted panel's own exits | §9 item 4 |
 
 **Correction, 2026-11-29.** Script `07` reported that 7.6% of liquid stock-days close within
 0.2pp of ±2.00% and an earlier draft of the research report read that as a circuit tier. `09`

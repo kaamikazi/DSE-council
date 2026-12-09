@@ -17,6 +17,7 @@ from app.research.distillation import (
     config as C,
 )
 from app.research.distillation import (
+    cpcv,
     features,
     models,
     portfolio,
@@ -261,7 +262,10 @@ def run_phase1(*, horizons: tuple[int, ...] = (C.HORIZON_SELECTION, C.HORIZON_EV
             sharpe = result.metrics.get("sharpe_excess")
             report["economic"]["deflated_sharpe"] = M.deflated_sharpe(
                 float(sharpe) if sharpe is not None else 0.0,
-                n_trials=max(1, registry.trial_count()),
+                # Configurations tried, not fits performed: a robustness refit of a
+                # fixed configuration is not a selection opportunity. Identical to
+                # trial_count() for the Phase 1-1c record.
+                n_trials=max(1, registry.selection_trial_count()),
                 n_periods=int(result.metrics.get("rebalances") or 0),
             )
 
@@ -272,5 +276,176 @@ def run_phase1(*, horizons: tuple[int, ...] = (C.HORIZON_SELECTION, C.HORIZON_EV
     C.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     out = C.RESULTS_DIR / "phase1_report.json"
     out.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+    report["report_path"] = str(out)
+    return report
+
+
+def run_cpcv_robustness(
+    *,
+    horizon: int = C.HORIZON_EVALUATION,
+    pbo_scorer_ids: tuple[str, ...] = (
+        "E1b_low_volatility",
+        "E1c_momentum_long",
+        "E1c_momentum_reversed",
+        "E2a_ridge",
+    ),
+) -> dict[str, Any]:
+    """Validation protocol section 6.4: the CPCV robustness distribution, plus PBO.
+
+    Two runs with different geometries, because they estimate different things — see
+    `cpcv`'s module docstring. Both refit already-declared configurations, so each is
+    recorded under a `robustness_` outcome and neither deflates the Sharpe ratio.
+
+    `E1a_zero_signal` is excluded from the PBO configuration set: it has no parameters
+    and no signal, so including it would pad the ranking denominator with a config no
+    researcher would ever select. `E2b_lgbm_rank` is excluded on cost — 70 splits of
+    gradient boosting is hours, and Phase 1 already established it loses to ridge by
+    0.038 IC.
+    """
+    full, manifest = P.build()
+    frame = P.development(full)
+    report: dict[str, Any] = {
+        "horizon": horizon,
+        "panel_rows": int(len(frame)),
+        "panel_manifest": manifest,
+        "features_declared": len(features.FEATURES),
+        "selection_trials_before": registry.selection_trial_count(),
+    }
+
+    ridge = models.Ridge()
+    distribution = cpcv.run_cpcv(frame, ridge, horizon=horizon)
+    report["cpcv"] = distribution
+    registry.record(
+        experiment_id="phase1d_cpcv_robustness",
+        model_id=ridge.model_id,
+        phase="phase1d_robustness",
+        horizon=horizon,
+        config={"scheme": "cpcv", "paths": len(distribution["paths_detail"])},
+        dataset_manifest={"rows": int(len(frame))},
+        outcome="robustness_cpcv",
+        metrics=distribution["all_paths"],
+        note=(
+            f"{len(distribution['paths_detail'])} refits of one declared configuration; "
+            "no new configuration, so not a selection trial"
+        ),
+    )
+
+    roster = {s.model_id: s for s in models.phase1_scorers()}
+    missing = [m for m in pbo_scorer_ids if m not in roster]
+    if missing:
+        raise ValueError(f"unknown scorer ids for PBO: {missing}")
+    scorers = [roster[m] for m in pbo_scorer_ids]
+    pbo = cpcv.run_pbo(frame, scorers, horizon=horizon)
+    report["pbo"] = pbo
+    registry.record(
+        experiment_id="phase1d_pbo",
+        model_id="+".join(pbo_scorer_ids),
+        phase="phase1d_robustness",
+        horizon=horizon,
+        config={"scheme": "cscv", "splits": pbo["splits"], "configs": list(pbo_scorer_ids)},
+        dataset_manifest={"rows": int(len(frame))},
+        outcome="robustness_pbo",
+        metrics={k: v for k, v in pbo.items() if isinstance(v, (int, float))},
+        note="CSCV over declared configurations; refits only, not selection trials",
+    )
+
+    report["selection_trials_after"] = registry.selection_trial_count()
+    report["ledger_entries_after"] = registry.trial_count()
+    C.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    (C.RESULTS_DIR / "phase1d_robustness_report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def run_paired_ridge_vs_rule(
+    *,
+    horizon: int = C.HORIZON_EVALUATION,
+    max_date: str | None = None,
+    era_label: str = "full_development",
+) -> dict[str, Any]:
+    """Section 9 item 2: the paired per-date test of ridge against the low-volatility rule.
+
+    The standing null is "ridge is a low-volatility portfolio". Section 3 compared the two
+    with marginal bootstrap intervals, which overlap — but both IC series are driven by the
+    same market on the same dates, so their marginal spreads are wide and largely shared.
+    Differencing within date removes that common component, which is the whole point: a
+    paired comparison can be decisive where two marginal intervals are not.
+
+    Scored through the same fold loop as `run_model`, against the same `fwd_{h}` target, so
+    the ICs here are directly comparable to the published numbers. `max_date` mirrors
+    `attribution.run`: pass "2021-12-31" for the clean pre-floor era, which is the figure
+    `docs/research/README.md` says to quote.
+
+    Both configurations are already declared and neither is being chosen here, so this is
+    recorded as a robustness outcome and does not deflate the Sharpe ratio.
+    """
+    full, manifest = P.build()
+    dataset_manifest = cast(dict[str, Any], manifest["dataset"])
+    dev = P.development(full)
+    if max_date is not None:
+        dev = dev[dev.Date <= pd.Timestamp(max_date)]
+    rows = P.modelling_rows(dev, horizon)
+    folds = splits.walk_forward(rows, horizon)
+    if not folds:
+        raise RuntimeError("no walk-forward folds; the sample is too short for a paired test")
+
+    target = f"fwd_{horizon}"
+    rule = models.SingleFeatureRule(
+        feature="r_vol_20", sign=-1.0, model_id="E1b_low_volatility"
+    )
+    ridge_scored, _ = _oos_scores(rows, models.Ridge(), horizon, folds)
+    rule_scored, _ = _oos_scores(rows, rule, horizon, folds)
+    if ridge_scored.empty or rule_scored.empty:
+        raise RuntimeError("one model produced no out-of-sample scores")
+
+    ic_ridge = M.daily_ic(ridge_scored, "score", target)
+    ic_rule = M.daily_ic(rule_scored, "score", target)
+    paired = M.paired_ic_test(
+        ic_ridge, ic_rule, horizon, label_a="ridge", label_b="low_volatility"
+    )
+
+    # The protocol requires era-stratified reporting, always.
+    by_era: dict[str, Any] = {}
+    for era in sorted(set(ridge_scored.era.unique()) & set(rule_scored.era.unique())):
+        era_ridge = M.daily_ic(ridge_scored[ridge_scored.era == era], "score", target)
+        era_rule = M.daily_ic(rule_scored[rule_scored.era == era], "score", target)
+        by_era[str(era)] = M.paired_ic_test(
+            era_ridge, era_rule, horizon, label_a="ridge", label_b="low_volatility"
+        )
+
+    report: dict[str, Any] = {
+        "phase": "phase1d_paired_test",
+        "era_label": era_label,
+        "max_date": max_date,
+        "horizon": horizon,
+        "folds": [f.as_dict() for f in folds],
+        "marginal_ridge": M.ic_summary(ic_ridge, horizon),
+        "marginal_low_volatility": M.ic_summary(ic_rule, horizon),
+        "marginal_bootstrap_ridge": M.block_bootstrap_ci(ic_ridge, horizon),
+        "marginal_bootstrap_low_volatility": M.block_bootstrap_ci(ic_rule, horizon),
+        "paired": paired,
+        "paired_by_era": by_era,
+        "selection_trials": registry.selection_trial_count(),
+    }
+    registry.record(
+        experiment_id=f"paired_ridge_vs_rule_{era_label}",
+        model_id="E2a_ridge_vs_E1b_low_volatility",
+        phase="phase1d_robustness",
+        horizon=horizon,
+        config={
+            "scheme": "paired_per_date_ic",
+            "era_label": era_label,
+            "max_date": max_date,
+            "note": "pre-declared null; no model selection, no new forecaster",
+        },
+        dataset_manifest=dataset_manifest,
+        outcome="robustness_paired_test",
+        metrics={k: v for k, v in paired.items() if isinstance(v, (int, float))},
+    )
+
+    C.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    out = C.RESULTS_DIR / f"phase1d_paired_{era_label}.json"
+    out.write_text(json.dumps(report, indent=2, default=str) + "\n", encoding="utf-8")
     report["report_path"] = str(out)
     return report

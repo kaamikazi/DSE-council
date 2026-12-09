@@ -170,3 +170,41 @@ def stratify(frame: pd.DataFrame, score: str, target: str, horizon: int, by: str
     if not rows:
         return pd.DataFrame()
     return pd.DataFrame(rows).set_index(by).sort_index()
+
+
+def paired_ic_test(
+    ic_a: pd.Series, ic_b: pd.Series, horizon: int, *, label_a: str = "a", label_b: str = "b"
+) -> dict[str, Any]:
+    """Paired per-date comparison of two models' cross-sectional IC.
+
+    Protocol section 9 item 2: marginal bootstrap intervals on two IC means can overlap
+    while the models still differ reliably, because the two series share dates and are
+    strongly correlated through the common market. Differencing within date removes that
+    shared component, which is why the paired test is the right one and the marginal
+    comparison is not.
+
+    Both the paired t and a block bootstrap on the difference are reported; the bootstrap
+    is the one to quote, since overlapping labels make the t's independence assumption
+    false, and the block length that fixes it is already 2h here.
+    """
+    joined = pd.concat([ic_a.rename("a"), ic_b.rename("b")], axis=1, join="inner").dropna()
+    if len(joined) < 4 * horizon:
+        return {"n_dates": int(len(joined)), "insufficient": True}
+    diff = joined.a - joined.b
+    n = int(len(diff))
+    mean = float(diff.mean())
+    sd = float(diff.std(ddof=1))
+    t_stat = mean / (sd / np.sqrt(n)) if sd > 0 else 0.0
+    return {
+        "label_a": label_a,
+        "label_b": label_b,
+        "n_dates": n,
+        f"mean_ic_{label_a}": round(float(joined.a.mean()), 6),
+        f"mean_ic_{label_b}": round(float(joined.b.mean()), 6),
+        "mean_difference": round(mean, 6),
+        "sd_difference": round(sd, 6),
+        "paired_t": round(float(t_stat), 4),
+        "share_of_dates_a_higher": round(float((diff > 0).mean()), 4),
+        "ic_correlation": round(float(joined.a.corr(joined.b)), 4),
+        "block_bootstrap": block_bootstrap_ci(diff, horizon),
+    }

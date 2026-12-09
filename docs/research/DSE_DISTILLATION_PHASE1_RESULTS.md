@@ -23,7 +23,7 @@ Protocol: `DSE_DISTILLATION_VALIDATION_PROTOCOL.md`.
 
 Three findings, in order of importance.
 
-1. **Non-linearity costs you performance.** A ridge regression on 13 effective ranked
+1. **Non-linearity costs you performance.** A ridge regression on 14 effective ranked
    features beats LightGBM LambdaRank by 0.021 IC at h=5 and 0.038 at h=20, and beats it in
    **six of seven years**. This is not noise and it is not a tuning failure — it is the same
    direction Sikder (2026) reports on DSE, where LightGBM was *significantly worse than a
@@ -70,7 +70,7 @@ only and repairs the *label* rather than the function class — a different mech
 | Dataset | `Mendeley_DSE_Historical_Prices_Adjusted_2012_to_2026.csv` — 1,080,313 rows, 486 tickers, 3,173 sessions, 0 duplicate keys, 0 nulls |
 | Universe | 20d ADV ≥ 5,000,000 BDT, close ≥ 10 BDT, ≥ 250 prior sessions, next bar exists, not band-locked on the decision day |
 | Analysis rows | 310,563 (h=20) / 312,944 (h=5), 376 tickers, median 122 names per session |
-| Features | 16 declared, **13 effective** (see §7 — three carry no cross-sectional information) |
+| Features | 17 declared, **14 effective** (see §7 — three carry no cross-sectional information; the earlier "16 declared, 13 effective" was a miscount, corrected in [Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §1) |
 | Target | Cross-sectional rank of forward return; h=5 for selection, h=20 for evaluation |
 | Validation | Purged expanding walk-forward, 7 folds, purge = h, embargo = 20 sessions |
 | Independent periods | 577 at h=5, **142** at h=20 (119 in the modelling frame, 66 in the out-of-sample validation blocks) |
@@ -258,7 +258,9 @@ Three observations.
 
 **The three market-state features are dead by construction.** They are identical across all
 names on a given date, so their within-date percentile rank is the constant 0.5 and they
-contribute exactly nothing. The declared feature count of 16 is really **13**. This is a design
+contribute exactly nothing. The declared feature count of 17 is really **14** (an earlier
+version of this section said 16 and 13; both were miscounts, corrected in
+[Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §1). This is a design
 defect in the feature specification, not a finding about markets: market state cannot enter a
 purely cross-sectional rank model as a rank. To use it, it must enter as an interaction with a
 stock-level feature, or the model must be conditioned on it. Reported rather than quietly
@@ -332,17 +334,46 @@ correct accounting — the rerun was a real refit, not a bookkeeping event. Any 
 work is over budget and must be declared in the Deflated Sharpe Ratio. The DSR reported in §4
 already uses 24.
 
-Owed, and not done:
+Owed. Items 1–5 are discharged (1 in Phase 1c; 2, 3, 4 and 5 in
+[Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) on 2026-12-05/06). Only item 6 remains:
 
 1. **The low-volatility attribution regression.** The standing null has not been formally
    tested. Until it is, "ridge forecasts DSE returns" cannot be distinguished from "ridge is a
    low-volatility portfolio".
-2. **A paired test of ridge against the low-volatility rule.** §3 reports marginal bootstrap
-   CIs, which overlap; a paired per-date comparison is the right test and was not run.
-3. **The CPCV robustness check and PBO.** Still outstanding, as `KNOWN_LIMITATIONS.md` says.
-4. **The survivorship bound** from the 1999–2025 file's delisting evidence.
-5. **A fix or removal of the three dead market-state features**, and a re-derivation of the
-   required effect sizes at 13 effective features rather than 16.
+2. ~~**A paired test of ridge against the low-volatility rule.**~~ **DISCHARGED 2026-12-06** —
+   [Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §8. The suspicion was right: the two IC
+   series correlate at 0.86, so differencing within date cuts the SD from ≈0.19 to 0.098 and
+   the marginals were the wrong instrument. Ridge beats the rule by **+0.0197** on the full
+   sample, bootstrap [0.003, 0.037], p(≤0) = 0.012. **But in the clean pre-floor era the
+   paired difference is +0.0163 with a bootstrap spanning zero, [−0.005, 0.036],
+   p(≤0) = 0.0725** — so ridge's advantage over the low-volatility rule is *not* established
+   there, and the standing null is weakened rather than rejected. The paired *t* of 5.07
+   disagrees, but it assumes an independence that overlapping 20-session labels violate;
+   quote the bootstrap. The advantage is largest in `E_floor` (+0.0366) and smallest in
+   `E_pre` (+0.0124), the same floor-era pattern as the raw IC.
+3. ~~**The CPCV robustness check and PBO.**~~ **DISCHARGED 2026-12-05** —
+   [Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §4–6. CPCV over 28 paths gives mean
+   IC +0.1241 (SD 0.0254, 28/28 positive), consistent with the walk-forward +0.1167; PBO
+   over 70 CSCV splits and four configurations is 0.0000. Neither changes the conclusion.
+   Note the limitation Phase 1d quantifies: 27 of the 28 paths are structurally impossible,
+   and the one that is not tests a window containing the whole floor era, so CPCV cannot
+   speak to deployability on this panel at all.
+4. ~~**The survivorship bound** from the 1999–2025 file's delisting evidence.~~
+   **DISCHARGED 2026-12-06** — [Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §9, and the
+   premise was false. That file has no usable delisting evidence: 80% of its apparent
+   delistings fall in December (21 on Dec 5 alone) while the file itself runs to late
+   December every year, and 4 of the 5 cases testable against the adjusted panel kept
+   trading for 549–1,001 sessions after their supposed death. The field records assembly
+   truncation. Measuring instead what the adjusted panel's own exits imply: **0.93% of
+   eligible name-sessions**, since only 8 of 52 exiting names ever passed the liquidity
+   gate. Vendor-level survivor selection stays unquantified for want of a listing register,
+   and must be disclosed rather than claimed excluded.
+5. ~~**A fix or removal of the three dead market-state features**, and a re-derivation of
+   the required effect sizes.~~ **DISCHARGED 2026-12-05** — removed from `features.CONTEXT`
+   in [Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) §1–3, with a proof that dropping
+   them changes no prediction and so incurred no trial. The re-derivation this item asked
+   for is **not needed**: the §6.2 bars are `t · SD(IC) / √n_periods` and contain no
+   feature-count term. They reproduce exactly at 0.034, 0.051 and 0.016.
 6. **Ablations A5–A12** (feature-family drops, listwise vs pairwise, direction vs ranking).
    Each is a trial and the budget is gone, so these need an explicit budget extension.
 
@@ -547,7 +578,7 @@ turned a bare null into a mechanism, and the mechanism is the contribution.
 
 **Write it up. The thesis chapter is complete and the story is now causal, not just negative:**
 
-> On the DSE cross-section, a linear model on 13 ranked features generates a genuine
+> On the DSE cross-section, a linear model on 14 ranked features generates a genuine
 > out-of-sample forecast — **mean IC +0.0906 in the clean pre-floor era** (+0.1167 over the
 > full sample, inflated by 18 months of administrative price control), verified non-leaking by
 > a label permutation that drives it to −0.0036. **After controlling for the low-volatility and
@@ -566,10 +597,13 @@ failure alone, because it says *why*.
 
 Still open, in order of value:
 
-1. **Discharge the rest of §9 before publishing.** The paired ridge-versus-rule test, the
-   CPCV/PBO robustness check, the survivorship bound from the 1999–2025 delisting evidence, and
-   the three dead market-state features. All small; none is likely to change the conclusion,
-   and all are the kind of thing a defence asks about.
+1. **Discharge the rest of §9 before publishing.** The CPCV/PBO check and the dead
+   market-state features were discharged on 2026-12-05
+   ([Phase 1d](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md)); neither changed the conclusion, as
+   expected. Still owed: the paired ridge-versus-rule test (the statistic is implemented in
+   `metrics.paired_ic_test`, the orchestration is not wired) and the survivorship bound,
+   which is blocked on how to use a 1999–2025 file that `load_panel()` rejects for duplicate
+   keys. Both are the kind of thing a defence asks about.
 2. **Phase 3, censored-label distillation.** Still open under the gate, and still the only path
    that could change the forecast rather than the policy. §11b has weakened its prospects
    sharply, though: in the clean pre-floor era there is **no** orthogonal forecasting skill left

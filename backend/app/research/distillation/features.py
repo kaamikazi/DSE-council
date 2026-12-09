@@ -25,7 +25,20 @@ SLACK = 1.5
 TREND = ["mom_20", "mom_60", "mom_120", "ma50_dist"]
 RISK = ["vol_20", "vol_60", "range_20", "downside_dev_20"]
 REVERSAL = ["ret_5", "zero_ret_share_20", "amihud_20", "turnover_20"]
-CONTEXT = ["c_zero_share_20", "c_lock_share_20", "mkt_vol_20", "mkt_mom_60", "mkt_dd"]
+# `mkt_vol_20`, `mkt_mom_60` and `mkt_dd` were declared here and removed on
+# 2026-12-05. They are market-level series, so they take one value per date; their
+# within-date rank is therefore every row tied, which `rank_within_date` maps to
+# 0.5 for every row of every date. A constant column's contribution is absorbable
+# by the unpenalised intercept at zero penalty cost, so ridge sets its coefficient
+# to exactly zero — which is what the Phase 1 run observed. Dropping them cannot
+# change a prediction, which is why this removal is a bookkeeping correction and
+# not a trial. `test_constant_rank_column_cannot_affect_a_ridge_prediction` pins it.
+#
+# A market-state feature can only enter a cross-sectional model through an
+# interaction with a name-level feature, never on its own. The raw `mkt_*` columns
+# are still built in `dataset.py` and remain in the panel for diagnostics; they are
+# no longer model inputs.
+CONTEXT = ["c_zero_share_20", "c_lock_share_20"]
 
 FEATURES = TREND + RISK + REVERSAL + CONTEXT
 FAMILIES = {"trend": TREND, "risk": RISK, "reversal": REVERSAL, "context": CONTEXT}

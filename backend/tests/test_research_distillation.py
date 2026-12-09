@@ -17,10 +17,12 @@ import pytest
 
 from app.research.distillation import (
     censoring,
+    cpcv,
     dataset,
     features,
     labels,
     models,
+    registry,
     splits,
 )
 from app.research.distillation import (
@@ -443,3 +445,236 @@ def test_closure_boundary_detected_in_real_panel() -> None:
     # between these two dates is the 66-day closure.
     assert str(sessions.index[boundaries[0]].date()) == "2020-03-25"
     assert str(sessions.index[boundaries[0] + 1].date()) == "2020-05-31"
+
+
+def test_constant_rank_column_cannot_affect_a_ridge_prediction() -> None:
+    """Why dropping the three market-state features was a correction, not a trial.
+
+    A market-level series takes one value per date, so every name ties on it and
+    `add_ranks` maps the whole column to exactly 0.5. Ridge penalises coefficients
+    but not the intercept, so a constant column's contribution is absorbed by the
+    intercept at zero penalty cost: its coefficient is exactly zero and predictions
+    are identical with and without it. This is a property of the estimator, proved
+    here on a synthetic design so it needs no fit on the research panel.
+    """
+    from sklearn.linear_model import Ridge as SkRidge  # type: ignore[import-untyped]
+
+    rng = np.random.default_rng(0)
+    rows = 400
+    live = rng.normal(size=(rows, 3))
+    constant = np.full((rows, 1), 0.5)
+    target = live @ np.array([1.5, -0.75, 0.25]) + rng.normal(scale=0.1, size=rows)
+
+    with_constant = SkRidge(alpha=1.0, fit_intercept=True).fit(
+        np.hstack([live, constant]), target
+    )
+    without = SkRidge(alpha=1.0, fit_intercept=True).fit(live, target)
+
+    assert with_constant.coef_[-1] == pytest.approx(0.0, abs=1e-12)
+    assert with_constant.coef_[:3] == pytest.approx(without.coef_, abs=1e-12)
+    assert with_constant.predict(np.hstack([live, constant])) == pytest.approx(
+        without.predict(live), abs=1e-12
+    )
+
+
+def test_market_state_features_are_no_longer_model_inputs() -> None:
+    """The removal stays removed, and the live context features stay live."""
+    for dead in ("mkt_vol_20", "mkt_mom_60", "mkt_dd"):
+        assert dead not in features.FEATURES
+        assert f"r_{dead}" not in features.ranked_names()
+    assert features.CONTEXT == ["c_zero_share_20", "c_lock_share_20"]
+    assert len(features.FEATURES) == 14
+    assert sum(len(v) for v in features.FAMILIES.values()) == len(features.FEATURES)
+
+
+def test_a_date_constant_column_ranks_to_exactly_one_half() -> None:
+    """The mechanism behind the removal, on the real ranking helper."""
+    dates = pd.to_datetime(["2020-01-01"] * 5 + ["2020-01-02"] * 5)
+    frame = pd.DataFrame(
+        {
+            "Date": dates,
+            "Ticker": [f"T{i}" for i in range(5)] * 2,
+            "eligible": True,
+            # Market-level: one value per date, so every name ties within the date.
+            "flat": [7.0] * 5 + [9.0] * 5,
+            "varying": [1.0, 2.0, 3.0, 4.0, 5.0] * 2,
+        }
+    )
+    ranked = features.rank_within_date(frame, ["flat", "varying"])
+    assert ranked["r_flat"].dropna().unique().tolist() == [0.5]
+    assert sorted(ranked["r_varying"].dropna().unique().tolist()) == [0.0, 0.25, 0.5, 0.75, 1.0]
+
+
+# --- CPCV and PBO (validation protocol section 6.4) -------------------------------
+
+
+def test_date_blocks_are_contiguous_exhaustive_and_within_development(
+    synthetic: pd.DataFrame,
+) -> None:
+    blocks = cpcv.date_blocks(synthetic, n_groups=8)
+    assert len(blocks) == 8
+    development_end = pd.Timestamp(C.DEVELOPMENT_END)
+    for start, end in blocks:
+        assert start <= end
+        assert end <= development_end
+    # Contiguous and ordered: each block starts after the previous one ends.
+    for (_, prev_end), (next_start, _) in zip(blocks, blocks[1:], strict=False):
+        assert next_start > prev_end
+
+
+def test_cpcv_path_counts_follow_the_protocol_geometry(synthetic: pd.DataFrame) -> None:
+    assert len(cpcv.cpcv_paths(synthetic, n_groups=8, test_groups=2)) == 28
+    # PBO needs equal halves, which is a different and larger set.
+    assert len(cpcv.cpcv_paths(synthetic, n_groups=8, test_groups=4)) == 70
+
+
+def test_slice_path_purges_every_label_that_reaches_a_test_span(
+    synthetic: pd.DataFrame,
+) -> None:
+    """The correctness core: no training label may overlap any test block."""
+    horizon = 20
+    paths = cpcv.cpcv_paths(synthetic, n_groups=8, test_groups=2)
+    checked = 0
+    for path in paths[:6]:
+        train, test = cpcv.slice_path(synthetic, path, horizon, embargo=C.EMBARGO_SESSIONS)
+        assert len(train) and len(test)
+        test_ords = set(test["ord"].unique())
+        train_ords = train["ord"].to_numpy()
+        # No training row sits inside a test block.
+        assert not (set(train_ords) & test_ords)
+        for start, end in path.test_spans:
+            span = synthetic.loc[synthetic.Date.between(start, end), "ord"]
+            s_ord, e_ord = int(span.min()), int(span.max())
+            # Purge: a label covering (t, t+h] must not reach the span.
+            assert not ((train_ords < s_ord) & (train_ords + horizon >= s_ord)).any()
+            # Embargo: nothing in the window just after the span.
+            assert not ((train_ords > e_ord) & (train_ords <= e_ord + C.EMBARGO_SESSIONS)).any()
+        checked += 1
+    assert checked == 6
+
+
+def test_cpcv_never_reaches_the_holdout(synthetic: pd.DataFrame) -> None:
+    holdout = pd.Timestamp(C.HOLDOUT_START)
+    for path in cpcv.cpcv_paths(synthetic, n_groups=8, test_groups=2):
+        train, test = cpcv.slice_path(synthetic, path, 20)
+        assert train.Date.max() < holdout
+        assert test.Date.max() < holdout
+
+
+def test_structurally_impossible_paths_are_flagged(synthetic: pd.DataFrame) -> None:
+    paths = cpcv.cpcv_paths(synthetic, n_groups=8, test_groups=2)
+    # Testing the first two blocks means every training block is later: impossible.
+    earliest = next(p for p in paths if p.test_groups == (0, 1))
+    assert earliest.structurally_impossible is True
+    # Testing the last two blocks trains only on earlier data: a real history.
+    latest = next(p for p in paths if p.test_groups == (6, 7))
+    assert latest.structurally_impossible is False
+    assert any(p.structurally_impossible for p in paths)
+    assert any(not p.structurally_impossible for p in paths)
+
+
+def test_pbo_is_undefined_for_a_single_configuration() -> None:
+    with pytest.raises(ValueError, match="at least two configurations"):
+        cpcv.probability_of_backtest_overfitting(
+            np.zeros((5, 1)), np.zeros((5, 1))
+        )
+
+
+def test_pbo_is_near_one_half_when_selection_carries_no_information() -> None:
+    rng = np.random.default_rng(11)
+    in_sample = rng.normal(size=(200, 6))
+    out_of_sample = rng.normal(size=(200, 6))  # independent of in-sample
+    result = cpcv.probability_of_backtest_overfitting(in_sample, out_of_sample)
+    assert result["splits_used"] == 200
+    assert 0.35 <= float(result["pbo"]) <= 0.65
+
+
+def test_pbo_is_low_when_one_configuration_is_genuinely_better() -> None:
+    rng = np.random.default_rng(12)
+    splits, configs = 200, 6
+    edge = np.zeros(configs)
+    edge[2] = 3.0  # configuration 2 is better both in and out of sample
+    in_sample = rng.normal(size=(splits, configs)) + edge
+    out_of_sample = rng.normal(size=(splits, configs)) + edge
+    result = cpcv.probability_of_backtest_overfitting(in_sample, out_of_sample)
+    assert float(result["pbo"]) < 0.15
+
+
+def test_only_genuine_selections_deflate_the_sharpe_ratio() -> None:
+    """Pins the trial basis the published DSR of 0.0063 was computed on.
+
+    That figure used `n_trials: 36`, the ledger count when Phase 1b ran. Attribution
+    regressions and robustness refits appended afterwards must not change it, or a rerun
+    silently reports a worse DSR than the one in the write-up.
+    """
+    entries = registry.load()
+    assert registry.selection_trial_count() == sum(
+        1 for entry in entries if registry.is_selection_trial(entry)
+    )
+    selection_outcomes = {
+        str(e.get("outcome", "")) for e in entries if registry.is_selection_trial(e)
+    }
+    assert selection_outcomes <= {"walk_forward_complete", "policy_sweep_cell", "phase3_walk_forward"}
+    for excluded in (
+        "attribution_analysis",
+        "holdout_final_evaluation",
+        "robustness_cpcv",
+        "robustness_pbo",
+        "robustness_paired_test",
+    ):
+        assert not registry.is_selection_trial({"outcome": excluded})
+    # A robustness run appends entries without changing the selection basis.
+    assert registry.trial_count() >= registry.selection_trial_count()
+
+
+def test_paired_ic_test_separates_models_whose_marginal_intervals_overlap() -> None:
+    """Why section 9 item 2 asks for a paired test rather than two marginal CIs.
+
+    Both series share a large common market component, so their marginal spreads are
+    wide and overlapping while the within-date difference is small, consistent and
+    clearly non-zero. Differencing is what recovers the signal.
+    """
+    rng = np.random.default_rng(5)
+    n = 400
+    dates = pd.bdate_range("2015-01-01", periods=n)
+    common = rng.normal(0.0, 0.20, size=n)  # market-wide, shared
+    a = pd.Series(common + 0.02 + rng.normal(0.0, 0.01, size=n), index=dates)
+    b = pd.Series(common + rng.normal(0.0, 0.01, size=n), index=dates)
+
+    result = M.paired_ic_test(a, b, horizon=20, label_a="ridge", label_b="rule")
+    assert result["n_dates"] == n
+    assert result["mean_difference"] == pytest.approx(0.02, abs=0.004)
+    # The paired comparison is decisive even though the marginals are not.
+    assert abs(float(result["paired_t"])) > 10
+    assert float(result["ic_correlation"]) > 0.9
+    assert float(result["block_bootstrap"]["boot_lo"]) > 0.0
+    marginal_sd = float(a.std(ddof=1))
+    assert marginal_sd > 10 * float(result["sd_difference"])
+
+
+def test_paired_ic_test_reports_insufficient_rather_than_guessing() -> None:
+    short = pd.Series([0.1, 0.2, 0.3], index=pd.bdate_range("2015-01-01", periods=3))
+    result = M.paired_ic_test(short, short, horizon=20)
+    assert result["insufficient"] is True
+
+
+def test_paired_ic_test_on_identical_series_shows_no_difference() -> None:
+    """A model compared against itself must produce exactly zero, not noise."""
+    rng = np.random.default_rng(21)
+    dates = pd.bdate_range("2016-01-01", periods=300)
+    series = pd.Series(rng.normal(0.05, 0.15, size=300), index=dates)
+    result = M.paired_ic_test(series, series.copy(), horizon=20)
+    assert result["mean_difference"] == pytest.approx(0.0, abs=1e-12)
+    assert result["sd_difference"] == pytest.approx(0.0, abs=1e-12)
+    assert result["paired_t"] == pytest.approx(0.0, abs=1e-12)
+    assert float(result["ic_correlation"]) == pytest.approx(1.0, abs=1e-9)
+
+
+def test_paired_ic_test_aligns_on_shared_dates_only() -> None:
+    """Unequal date coverage must inner-join, never pad, or the pairing is fake."""
+    a = pd.Series([0.1] * 200, index=pd.bdate_range("2016-01-01", periods=200))
+    b = pd.Series([0.0] * 200, index=pd.bdate_range("2016-03-01", periods=200))
+    shared = a.index.intersection(b.index)
+    result = M.paired_ic_test(a, b, horizon=20)
+    assert result["n_dates"] == len(shared)
+    assert result["mean_difference"] == pytest.approx(0.1, abs=1e-12)

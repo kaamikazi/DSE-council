@@ -22,14 +22,22 @@ Code lives in `backend/app/research/distillation/`, tests in
 > 6.77%.
 >
 > **Before writing any of this up**, discharge the short list in
-> `DSE_DISTILLATION_PHASE1_RESULTS.md` §9: the paired ridge-versus-rule test, the CPCV/PBO
-> robustness check, the survivorship bound, and removal of the three dead market-state
-> features. None is expected to change the conclusion; all are the kind of thing a defence asks
-> about.
+> `DSE_DISTILLATION_PHASE1_RESULTS.md` §9. Two of the four are done as of 2026-12-05 — the
+> CPCV/PBO robustness check and the dead market-state features, in
+> `DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md`. Neither changed the conclusion, as expected.
+> **All four are now discharged** (2026-12-06), and two of them changed what can be
+> claimed. The paired ridge-versus-rule test: in the clean pre-floor era ridge's advantage
+> over the low-volatility rule has a bootstrap interval spanning zero (+0.0163,
+> [-0.005, 0.036], p = 0.0725), so it is **not** established there. The survivorship bound:
+> item 4's premise was false — the 1999-2025 file records assembly truncation, not
+> delistings — so the bound comes from the adjusted panel's own exits instead, at **0.93%**
+> of eligible name-sessions, with vendor-level selection left explicitly unquantified. Phase 1d
+> also corrected the feature count (17 declared, 14 effective — not 16 and 13) and pinned
+> the trial basis the published DSR rests on.
 
 ## State at close — 2026-11-29
 
-**Gate 1 failed at both horizons. Phase 2 is not built.** A ridge regression on 13 ranked
+**Gate 1 failed at both horizons. Phase 2 is not built.** A ridge regression on 14 ranked
 features reaches mean cross-sectional IC **+0.1167** at a 20-session horizon (*t* = 5.70,
 77.2% of days positive), beats LightGBM LambdaRank by 0.038, and converts to **+11.96% gross
 but +1.17% net** of the repository's existing cost assumptions. Deflated Sharpe 0.000.
@@ -67,6 +75,7 @@ The holdout, 2024-02-01 → 2026-01-22, is untouched (`holdout_evaluations: 0`).
 | Document | What it is |
 |---|---|
 | [DSE_DISTILLATION_PHASE1_RESULTS.md](DSE_DISTILLATION_PHASE1_RESULTS.md) | **Start here.** What was run, what it found, the two defects found and fixed, and what is owed |
+| [DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md](DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md) | CPCV and PBO, the feature-count correction, and the trial basis the published DSR rests on |
 | [DSE_DISTILLATION_RESEARCH.md](DSE_DISTILLATION_RESEARCH.md) | The pre-build audit: repository inspection, data audit, the six research questions answered on the data, architecture comparison, failure modes |
 | [DSE_DISTILLATION_ARCHITECTURE.md](DSE_DISTILLATION_ARCHITECTURE.md) | Architecture, mathematical formulation, module contracts, configuration, tests, compute budget |
 | [DSE_DISTILLATION_EXPERIMENT_MATRIX.md](DSE_DISTILLATION_EXPERIMENT_MATRIX.md) | The 7-cell matrix, three gates, phased roadmap, 20 ablations |
@@ -95,16 +104,26 @@ Verification, all three clean as of 2026-11-29:
 
 ## Things to know before extending this
 
-- **The ledger stands at 42 trials and is over budget.** Phase 1's budget was 24 and is
+- **The ledger stands at 44 entries; the DSR basis is 36.** Phase 1's budget was 24 and is
   spent; Phase 1b's six policy cells were run twice (once under a superseded cost denominator),
-  taking the total to 36, and Phase 1c's attribution regressions another 6 (four full-era, two pre-floor), for 42. Every fit increments
-  `reports/research_distillation/trial_ledger.jsonl`, and that count feeds the Deflated Sharpe
-  Ratio, which currently reads **0.0063** for the best policy cell. Any further work must
-  declare its own budget and carry the cumulative count.
+  taking the total to 36, Phase 1c's attribution regressions another 6, and Phase 1d's two
+  robustness runs another 2, for 44. Every fit increments
+  `reports/research_distillation/trial_ledger.jsonl`.
+
+  **Use `registry.selection_trial_count()`, not `trial_count()`, for the Deflated Sharpe
+  Ratio.** It returns **36** — the 24 walk-forward fits plus the 12 policy cells — which is
+  exactly the `n_trials` the published **0.0063** was computed with. Attribution regressions
+  explain a fixed model and robustness refits re-estimate a declared one; neither creates an
+  opportunity to select a flattering configuration, so counting them would mean checking your
+  work harder reported a worse DSR. See
+  `DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md` §7. Any further work must declare its own budget
+  and carry the cumulative *selection* count.
 - **`HOLDOUT_START` is a module constant and `splits.walk_forward` raises on any fold that
   reaches it.** Three holdout evaluations are permitted across the whole programme; zero have
   been used.
-- **Three of the 16 declared features are dead.** The market-state columns are constant within
+- ~~**Three of the 16 declared features are dead.**~~ **Fixed 2026-12-05.** The count was 17
+  declared, 14 effective; the three market-state columns are now removed. Original note: the
+  market-state columns are constant within
   a date, so their cross-sectional rank is constant and their ridge coefficients are exactly
   zero. Effective dimensionality is 13. Fix or remove them before trusting any power
   calculation that assumes 16.

@@ -1,5 +1,133 @@
 # Known Limitations
 
+## Open design decision: Task B `attention_label` specification (two sub-questions) — 2026-12-08
+
+- **Background (what is authoritative vs. prompt-constructed in `backend/app/services/watchtower.py`):**
+  - The `raw_attention_label` formula at `watchtower.py:1904-1906` (`"HIGH_ATTENTION" if score >= 8 else "WATCH" if score >= 4 else "NORMAL"`) is **authoritative** and legitimises reconstructing `raw_attention_label` for legacy `v0.1.0`/`v0.2.0` records where the key was `null`.
+  - However, Watchtower **never composes** `raw_attention_label` and `report_label` into a single label and establishes **no precedence** between them: `_classify()` (`watchtower.py:1444-1479`) keeps `report_label` gated (`UNVERIFIED_INSTRUMENT` / non-`ACTIVE` / non-`USABLE` → `DATA_ISSUE`; `NON_EQUITY` → `NORMAL`; short history → `INSUFFICIENT_HISTORY`), sector breadth (`watchtower.py:1565`) uses `raw_attention_label` for `anomaly_count`, and market overview (`watchtower.py:2071-2072`, `:2101-2103`) tallies `raw_counts` and `report_label_counts` **side by side** as two distinct reported quantities.
+  - The composite rule (`use raw_attention_label when score>=4 else report_label/NORMAL`) exists **only** in `prompts.py:46`.
+- **Three-class breakdown of the 22 divergent retained Task B traces (`reports/llm_distillation/task_b_attention_divergence_breakdown.json`):**
+  Across all 128 retained Task B teacher traces (`328` total retained), 22 (`14 train / 3 val / 5 test`) diverge from `derive_expected_attention_label()` (`B`): **3** Class 1 (`undetermined_pending_precedence_decision`), **8** Class 2 (`explained_by_else_branch_notation_ambiguity`), and **11** Class 3 (`teacher_error_under_any_reading`). **The teacher is demonstrably unreliable on Task B `attention_label` — Class 3 alone establishes that — while the correct label for Class 1 and Class 2 remains open** under the two independent sub-questions below:
+- **Sub-question 1 — Gate precedence (`Class 1`):**
+  - *Question:* Should the `DATA_ISSUE` / data-integrity gate survive `score >= 4`, or does the anomaly score override it above threshold?
+  - *Options:* **Option A (gate wins):** an instrument that is `UNVERIFIED_INSTRUMENT`, non-`ACTIVE`, has unusable data, or has insufficient history is `DATA_ISSUE` regardless of attention score (consistent with `_classify()`'s purpose; implies the `prompts.py:46` composite is defective on Class 1). **Option B (score wins above threshold):** as `prompts.py:46` currently states (`raw_attention_label` overrides `report_label` when `score >= 4`; implies Class 1 traces are off-spec).
+  - *Scope:* **Class 1 — `3` retained Task B traces (`1 train / 1 val / 1 test`: `task_b_0009`, `task_b_0014`, `task_b_0017`)**. Changes no model weights and no frozen artifact.
+  - *Status:* **Undecided.**
+- **Sub-question 2 — Else-branch notation (`Class 2`):**
+  - *Question:* `prompts.py:46` writes the `score < 4` branch as `"report_label/NORMAL"`, which is ambiguous between `"use report_label"` (`DATA_ISSUE` on all 8 traces, as implemented in `derive_expected_attention_label`) and `"use NORMAL"` (the `raw`/`NORMAL` label, as the teacher read it on all 8 traces). This is a **notation defect in `prompts.py:46` independent of Sub-question 1**; resolving Sub-question 1 does **not** resolve it.
+  - *Scope:* **Class 2 — `8` retained Task B traces (`5 train / 0 val / 3 test`: `task_b_0023`, `task_b_0037`, `task_b_0047`, `task_b_0051`, `task_b_0053`, `task_b_0085`, `task_b_0087`, `task_b_0127`)**. Changes no model weights and no frozen artifact.
+  - *Status:* **Undecided.**
+- **Determinable teacher error unaffected by either sub-question (`Class 3`):**
+  - **Class 3 — `11` retained Task B traces (`8 train / 2 val / 1 test`: `task_b_0001`, `task_b_0003`, `task_b_0004`, `task_b_0007`, `task_b_0008`, `task_b_0011`, `task_b_0012`, `task_b_0013`, `task_b_0015`, `task_b_0016`, `task_b_0019`)** are **`teacher_error_under_any_reading`** — neither Sub-question 1 nor Sub-question 2 affects them. Every one of these 11 traces emits `HIGH_ATTENTION` at `score = 4` or `score = 7` (e.g., `task_b_0019` at `score = 4`), matching neither Option A (`DATA_ISSUE`), Option B (`WATCH`), nor the authoritative `watchtower.py:1905` formula (`HIGH_ATTENTION` requires `score >= 8`).
+- **Deferral & provenance note:** Both sub-questions must be resolved and argued explicitly in the thesis, not inherited from a prompt comment. Until resolved, neither the teacher label nor the derived composite rule is treated as ground truth for Task B `attention_label`, and no accuracy claim is made on it. Resolving either sub-question in a way that contradicts `prompts.py:46` would require editing `prompts.py` and therefore re-running teacher generation and student retraining, which is why **both sub-questions are deferred alongside the entity-global split retrain** rather than fixed now (preserving the provenance of `prompts.py`, the 351 teacher generations, the frozen 328/23 filter, the trained GGUF, and all three `preds_*.jsonl` eval runs).
+
+## Pillar 1 holdout and Pillar 2 LLM distillation limitations — 2026-12-07
+
+- **Holdout equal-weight benchmark correction (Fix 1).** The initial holdout report
+  (`reports/research_distillation/final_holdout_report.json`) built its zero-cost
+  equal-weight universe proxy via `portfolio.simulate(..., top_k=146)` with `score=1.0`.
+  Because `simulate()` silently skipped any rebalance date with fewer than `top_k` names,
+  3 of 7 rebalance periods were dropped while `n_sessions` still spanned the full 420
+  calendar sessions (compounding ~240 sessions of loss over a 420-session denominator),
+  and `nlargest(146, "score")` broke a 146-way tie by frame order. `portfolio.simulate()`
+  now fills short periods rather than silently skipping, resets `held` on any genuinely
+  skipped gap, and computes `n_sessions` strictly from compounded period lengths;
+  `portfolio.simulate_equal_weight_universe()` weights all eligible names per date without
+  `top_k` truncation. The equal-weight reference in `final_holdout_report.json` was
+  recomputed in place without touching `trial_ledger.jsonl` (corrected 60-session
+  reference: `−23.51%` annualized, `−34.6%` max DD, TV T-bill Sharpe `−1.456` across all
+  7/7 rebalances, vs. prior buggy `−26.55%` / `−37.6%` / `−5.888` on 4/7 rebalances).
+- **Holdout trial 62 is not bit-reproducible from commit metadata alone.**
+  `reports/research_distillation/trial_ledger.jsonl` trial 62 (`final_holdout_2024_2026`,
+  holdout evaluation `#1 of 3 permitted`) was executed from a dirty working tree
+  (`code.dirty = "yes"`, `git_sha = f118a605`) against a cached panel whose manifest
+  records `dataset.sha256 = "not_computed"`. The underlying adjusted CSV was never
+  modified, and the holdout has not been re-run so as not to consume evaluation #2, but
+  strict commit-and-hash bit-reproducibility is not established for trial 62.
+- **Cross-task ticker overlap in the frozen LLM distillation splits (Fix 2).** Within
+  each task, document/chunk `group_key` overlap and within-task ticker overlap between
+  `test.jsonl` and `train.jsonl ∪ val.jsonl` are both `0`. Across tasks, however, per-task
+  namespaced grouping allowed **4 of 33 distinct test tickers** (`BANKASIA`, `DELTASPINN`,
+  `REGENTTEX`, `SALVO`) to appear in `train`/`val` under one task and in `test` under
+  another (`BANKASIA`, `REGENTTEX`, `SALVO`: Task A PSI in train → Task B Watchtower in
+  test; `DELTASPINN`: Task B Watchtower in train → Task A Bangla news in test).
+  `corpus_builder.py` now enforces entity-global split assignment for future builds, while
+  the already-trained/evaluated frozen splits remain disclosed and programmatically
+  audited in `benchmark_summary.md` (retraining on entity-global splits remains open).
+- **Circular verifier conformity and teacher-fidelity scoring (Fix 3).** In
+  `backend/app/research/llm_distillation/eval_harness.py`, `Verifier Conformity %` is
+  scored by the exact same deterministic verifier (`verifier.verify_output`) that filtered
+  the 328/351 teacher generations used to train the student — making it a training-filter
+  conformity metric, not an independent correctness benchmark (see
+  `docs/research/VERIFIER_COVERAGE.md` for the exact per-task syntactic vs. semantic
+  coverage map). Likewise, `Teacher Agreement (Primary / Secondary)` measures fidelity to
+  verifier-filtered Gemini teacher outputs (`gemini-3.1-flash-lite`: 183 raw;
+  `gemini-3.5-flash-lite`: 168 raw), not human-adjudicated ground truth. A blank, blind
+  59-item adjudication instrument and fail-closed scoring harness now exist
+  (`reports/llm_distillation/human_adjudication_worksheet.jsonl`, companion
+  `reports/llm_distillation/ADJUDICATION_INSTRUCTIONS.md`, and
+  `backend/app/research/llm_distillation/adjudication.py`), **but no human gold labels
+  exist yet** (all 59 rows are strictly empty). Until the human operator fills in all 59
+  rows and runs `adjudication.py score`, every Pillar 2 accuracy figure remains
+  deterministic filter conformity or Gemini teacher fidelity, and human-adjudicated
+  semantic correctness remains unmeasured.
+- **Small evaluation sample sizes and wide confidence intervals (Fix 3).** The held-out
+  LLM test set has `N = 59` overall (`Task A = 28`, `Task B = 23`, `Task C = 8`), so
+  overall proportions carry Wilson 95% CIs of roughly ±7–12 pp, and Task C (`n = 8`) is
+  statistically underpowered on its own.
+- **Formatting vs. distillation decomposition and tail latency (Fix 4).** Zero-shot
+  `qwen3:4b` (`39.0%` verifier conformity; `8.7%` on Task B) is an unprompted-format floor
+  whose collapse is driven by JSON schema non-compliance. Adding a fair base-model
+  baseline (`qwen3_4b_constrained_1shot`: base `qwen3:4b` with 1-shot exemplar + Ollama
+  JSON-Schema grammar decoding) raises Verifier Conformity to `83.0%` (`100.0%` on
+  Task B), confirming that most of the `39.0% -> 91.5%` conformity jump is schema
+  formatting. Genuine distillation gains appear in semantic teacher fidelity
+  (`Teacher Agreement Secondary`: `39.0%` constrained 1-shot → `77.7%` distilled;
+  Task B blocking-gate Jaccard `0.0%` → `68.8%`; Task A primary DSE relevance `67.9%` →
+  `92.9%`) and operational tail latency on RTX 3050 4 GB (`p95`: `89.2 s` constrained
+  1-shot → `24.6 s` distilled; `mean`: `35.5 s` → `11.9 s`). Even after distillation, a
+  24.6 s p95 tail latency limits synchronous interactive throughput on a 4 GB laptop GPU.
+- **Unchecked empty `blocking_gates` in the frozen verifier filter (Item 5).** The frozen
+  328/351 teacher filter (`verifier.verify_output`) was applied without a gate-population
+  check (`TaskBOutput.blocking_gates` permits `[]`), so a schema-valid Task B triage
+  answer with an empty gate list counts as full conformity — exposed by
+  `qwen3_4b_constrained_1shot` emitting `blocking_gates: []` on 23/23 Task B test items
+  while scoring `100.0%` Task B Verifier Conformity (`0.0%` Gate Populated). A diagnostic
+  audit across all 328 retained teacher traces shows **0 of 128 retained Task B traces
+  (0 of 328 total retained traces)** actually had empty `blocking_gates`, while
+  `qwen3_4b_distilled` populates gates on 23/23 (`100.0%`). To avoid retroactively
+  invalidating the frozen filter provenance and already-trained GGUF, `gates_populated`
+  is reported as an additive non-filtering diagnostic only; re-filtering and retraining
+  under a stricter gate-population rule remains open work.
+- **At-floor primary metrics, marginal overall clearance, and Task B `attention_label`
+  prompt-rule divergence (2026-12-08 audit).** Two of the three task-level primary
+  agreement metrics sit at their constant-predictor majority floors (**Task B
+  `attention_label`: 78.3% majority floor `[AT FLOOR]`**; **Task C
+  `answerable_from_excerpt`: 75.0% majority floor at `n = 8` `[AT FLOOR]`**). Overall
+  `Teacher Agreement (Primary)` (`84.75%` distilled vs. `74.58%` majority baseline +
+  `9.15 pp` Wilson 95% CI half-width = `83.73%`) clears the threshold by only **1.02 pp
+  (marginal)** while averaging over those two at-floor components, so quoting it without
+  its floor overstates demonstrated capability. Furthermore, `verifier.py`'s additive
+  `attention_label_matches_rule` diagnostic (`Task B Prompt-Rule Conformity %`: `0.0%`
+  zeroshot, `91.3%` constrained 1-shot, `87.0%` distilled) measures conformity to the
+  `prompts.py:46` composite rule — **not** semantic correctness — and is itself at its
+  constant `'always DATA_ISSUE'` floor (`20/23 = 87.0%`, identical to distilled;
+  `at_floor: true`), so its value lies in flagging target inconsistency rather than
+  ranking models. Across all 128 retained Task B teacher traces, **22 of 128** (`14`
+  train / `3` val / `5` test) diverge from the `prompts.py:46` composite in three classes
+  (`reports/llm_distillation/task_b_attention_divergence_breakdown.json`): **3**
+  `undetermined_pending_precedence_decision` (`1/1/1`), **8**
+  `explained_by_else_branch_notation_ambiguity` (`5/0/3`), and **11**
+  `teacher_error_under_any_reading` (`8/2/1`, e.g., `task_b_0019` emitting
+  `HIGH_ATTENTION` at `score = 4` when `watchtower.py:1905` requires `score >= 8`). Class
+  3 alone establishes that the teacher is demonstrably unreliable on Task B
+  `attention_label`, while Classes 1 and 2 remain open under the two undecided `2026-12-08`
+  sub-questions above. Task B `attention_label` has been removed from the blank 59-item human adjudication worksheet
+  (which adds ordinal `correct`/`partially_correct`/`incorrect` quality ratings for
+  `evidence_spans`, `key_observed_metrics`, `required_operator_actions`,
+  `operator_briefing`, and `cited_clauses`; **all 59 rows remain blank pending operator
+  adjudication**).
+
 ## Out-of-sample validation — 2026-11-23
 
 - The four headline portfolio strategies are **not walk-forward tested and cannot be**:
@@ -12,9 +140,15 @@
   genuine purged walk-forward: a 75-session purge between each training block and the
   window that scores it, plus an equal embargo before the final holdout. Series too short
   to support the purge raise instead of reporting a contaminated result as out-of-sample.
-- **Combinatorial Purged CV is not implemented.** Walk-forward is the weaker out-of-sample
-  scheme by the published comparisons, so a CPCV robustness check is still owed before any
-  selection result here is presented as robust.
+- ~~**Combinatorial Purged CV is not implemented.**~~ **Implemented 2026-12-05** for the
+  cross-sectional research stream, in `app.research.distillation.cpcv`: a 28-path CPCV
+  distribution and a 70-split CSCV probability of backtest overfitting, both purged by the
+  label horizon and embargoed by 20 sessions. Results and their limits are in
+  `docs/research/DSE_DISTILLATION_PHASE1D_ROBUSTNESS.md`. Two caveats carry forward. On this
+  panel 27 of 28 CPCV paths train on data later than they test, and the single exception
+  tests a window containing the whole administrative price-floor era, so CPCV cannot speak to
+  deployability here — walk-forward remains the headline. And **the four rule-based strategies
+  in this repository still have no CPCV check**; this covers the research stream only.
 - **Parameter sensitivity remains in-sample.** It runs each grid pair over the full series,
   so it describes the shape of the grid, not out-of-sample stability.
 - Re-freezing the three strategy code hashes for this change left every parameter hash
