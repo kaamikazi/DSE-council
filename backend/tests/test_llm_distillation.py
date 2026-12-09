@@ -1461,3 +1461,342 @@ def test_seed_variance_r8_flags_procedurally_mixed_seeds(tmp_path: Path) -> None
     md = sv.render_markdown(summary)
     assert "procedurally mixed" in md
     assert "213 rows / 81 steps" in md and "223 rows / 84 steps" in md
+
+
+def _make_cli_fixture(
+    tmp_path: Path,
+    primaries: dict[int, float],
+    *,
+    manifest_seeds: set[int] | None = None,
+    manifest_overrides: dict[int, dict[str, Any]] | None = None,
+) -> tuple[Path, Path, dict[str, str]]:
+    """Build a throwaway frozen report_dir (with copies of the 3 frozen metrics_*.json plus
+    uncollected seed metrics/preds) and a Drive-style manifests source dir."""
+    import hashlib
+    import shutil
+
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    frozen_dir = tmp_path / "reports_copy"
+    frozen_dir.mkdir(parents=True, exist_ok=True)
+    frozen_names = (
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+    )
+    frozen_digests: dict[str, str] = {}
+    for name in frozen_names:
+        src = DEFAULT_REPORT_DIR / name
+        dst = frozen_dir / name
+        shutil.copy2(src, dst)
+        frozen_digests[name] = hashlib.sha256(dst.read_bytes()).hexdigest()
+
+    base = json.loads((DEFAULT_REPORT_DIR / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
+    for seed, primary in primaries.items():
+        data = json.loads(json.dumps(base))
+        data["run_label"] = f"qwen3_4b_distilled_seed{seed}"
+        data["primary_agreement_pct"] = primary
+        data["gate_populated_pct"] = 100.0
+        (frozen_dir / f"metrics_qwen3_4b_distilled_seed{seed}.json").write_text(
+            json.dumps(data, indent=2), encoding="utf-8"
+        )
+        (frozen_dir / f"preds_qwen3_4b_distilled_seed{seed}.jsonl").write_text(
+            json.dumps(
+                {
+                    "example_id": "task_b_0017",
+                    "task_type": "task_b_watchtower_triage",
+                    "parsed_output": {"blocking_gates": ["IDENTITY_VERIFICATION_REQUIRED"]},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    drive_dir = tmp_path / "drive_seed_variance"
+    drive_dir.mkdir(parents=True, exist_ok=True)
+    to_write = set(primaries) if manifest_seeds is None else manifest_seeds
+    default_real_proc = {
+        "rows": {"train_used_by_trainer": 213},
+        "effective_config": {"total_optimizer_steps": 81, "packing": False, "config_drift": []},
+    }
+    for seed in sorted(to_write):
+        ov = json.loads(json.dumps(default_real_proc))
+        if manifest_overrides and seed in manifest_overrides:
+            for k, v in manifest_overrides[seed].items():
+                if isinstance(v, dict) and isinstance(ov.get(k), dict):
+                    ov[k].update(v)
+                else:
+                    ov[k] = v
+        m = _clean_seed_manifest(seed, ov)
+        sdir = drive_dir / f"seed_{seed}"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / "manifest.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+
+    return frozen_dir, drive_dir, frozen_digests
+
+
+def test_seed_variance_main_happy_path_five_seeds_and_manifest_copy_semantics(
+    tmp_path: Path,
+) -> None:
+    """Task 2.1 & 2.2: CLI happy path across 5 seeds collects metrics/preds, copies manifests
+    from Drive without moving them, refuses silent overwrite on drift, and writes JSON/markdown
+    identical to direct `aggregate()` / `render_markdown()` calls."""
+    import hashlib
+
+    import pytest
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 83.05, 404: 84.75}
+    frozen_dir, drive_dir, frozen_digests = _make_cli_fixture(tmp_path, primaries)
+
+    rc = sv.main(
+        [
+            "--collect",
+            "--manifests-from",
+            str(drive_dir),
+            "--report-dir",
+            str(frozen_dir),
+            "--summary-out",
+            "cli_summary.json",
+            "--table-out",
+            "cli_table.md",
+        ]
+    )
+    assert rc == 0
+
+    seed_dir = frozen_dir / "seed_variance"
+    summary_path = seed_dir / "cli_summary.json"
+    table_path = seed_dir / "cli_table.md"
+    assert summary_path.is_file()
+    assert table_path.is_file()
+
+    # Original Drive manifests remain intact (copied, never moved) and match destinations byte-for-byte.
+    for seed in primaries:
+        src_m = drive_dir / f"seed_{seed}" / "manifest.json"
+        dst_m = seed_dir / f"seed_{seed}" / "manifest.json"
+        assert src_m.is_file(), "collect_seed_manifests must copy, never move, the Drive original"
+        assert dst_m.is_file(), "collect_seed_manifests must copy manifest into seed_dir"
+        assert src_m.read_bytes() == dst_m.read_bytes()
+
+    # Identical content re-copy is a no-op; differing content raises with both paths named.
+    assert sv.collect_seed_manifests(drive_dir, seed_dir=seed_dir) == []
+    drifted_src = drive_dir / "seed_101" / "manifest.json"
+    orig_src_bytes = drifted_src.read_bytes()
+    drifted_src.write_text('{"seed": 101, "tampered": true}\n', encoding="utf-8")
+    with pytest.raises(FileExistsError) as exc_info:
+        sv.collect_seed_manifests(drive_dir, seed_dir=seed_dir)
+    err_msg = str(exc_info.value)
+    assert str(drifted_src) in err_msg
+    assert str(seed_dir / "seed_101" / "manifest.json") in err_msg
+    drifted_src.write_bytes(orig_src_bytes)
+
+    # Written JSON matches direct aggregate() on admitted_seeds and metrics; markdown is byte-identical.
+    direct = sv.aggregate(seed_dir)
+    direct_roundtrip = json.loads(json.dumps(direct))
+    written = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert written["admitted_seeds"] == direct_roundtrip["admitted_seeds"] == [42, 101, 202, 303, 404]
+    assert written["metrics"] == direct_roundtrip["metrics"]
+    assert written["manifest_override_used"] is False
+    assert table_path.read_bytes() == sv.render_markdown(direct).encode("utf-8")
+
+    # All three frozen metrics_*.json in the temp fixture are untouched.
+    for name, digest in frozen_digests.items():
+        assert hashlib.sha256((frozen_dir / name).read_bytes()).hexdigest() == digest
+
+
+def test_seed_variance_main_missing_manifest_exits_nonzero_and_override_records_flag(
+    tmp_path: Path, capsys: Any
+) -> None:
+    """Task 2.3: missing manifest causes non-zero exit naming `--manifests-from` and Drive path;
+    `--allow-missing-manifests` succeeds and records `manifest_override_used: True`."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 83.05, 404: 84.75}
+    frozen_dir, drive_dir, _ = _make_cli_fixture(
+        tmp_path, primaries, manifest_seeds={42, 101, 202, 404}  # seed 303 manifest absent
+    )
+
+    rc_fail = sv.main(
+        [
+            "--collect",
+            "--manifests-from",
+            str(drive_dir),
+            "--report-dir",
+            str(frozen_dir),
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc_fail != 0
+    assert "--manifests-from" in captured.err
+    assert sv.DRIVE_SEED_VARIANCE_PATH in captured.err
+    assert "303" in captured.err
+    assert not (frozen_dir / "seed_variance" / "seed_variance_summary.json").exists()
+
+    rc_ok = sv.main(
+        [
+            "--report-dir",
+            str(frozen_dir),
+            "--allow-missing-manifests",
+        ]
+    )
+    assert rc_ok == 0
+    written = json.loads(
+        (frozen_dir / "seed_variance" / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    assert written["manifest_override_used"] is True
+    assert written["require_manifests"] is False
+    assert written["missing_manifests"] == [303]
+    assert written["admitted_seeds"] == [42, 101, 202, 303, 404]
+
+
+def test_seed_variance_main_all_excluded_by_r8_exits_nonzero_and_writes_no_table(
+    tmp_path: Path,
+) -> None:
+    """Task 2.4: when every seed fails R8, `main()` exits non-zero, writes the exclusion audit
+    summary and markdown, and prints no metric table."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 83.05, 404: 84.75}
+    packed = {
+        "rows": {"train_used_by_trainer": 119},
+        "effective_config": {"total_optimizer_steps": 90, "packing": True, "config_drift": ["packed"]},
+    }
+    frozen_dir, drive_dir, _ = _make_cli_fixture(
+        tmp_path, primaries, manifest_overrides={s: packed for s in primaries}
+    )
+
+    rc = sv.main(
+        [
+            "--collect",
+            "--manifests-from",
+            str(drive_dir),
+            "--report-dir",
+            str(frozen_dir),
+        ]
+    )
+    assert rc == 2
+
+    seed_dir = frozen_dir / "seed_variance"
+    summary = json.loads((seed_dir / "seed_variance_summary.json").read_text(encoding="utf-8"))
+    table = (seed_dir / "seed_variance_table.md").read_text(encoding="utf-8")
+    assert summary["admitted_seeds"] == []
+    assert summary["n_seeds_admitted"] == 0
+    assert sorted(int(k) for k in summary["excluded_seeds"]) == [42, 101, 202, 303, 404]
+    assert "| Metric |" not in table
+    assert "No seeds admitted" in table
+
+
+def test_seed_variance_main_and_collect_refuse_frozen_basenames(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Task 2.5: `--collect`, `collect_seed_manifests`, and `main()` refuse frozen basenames
+    and leave all three frozen `metrics_*.json` in the temp fixture byte-identical."""
+    import hashlib
+
+    import pytest
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 83.05, 404: 84.75}
+    frozen_dir, drive_dir, frozen_digests = _make_cli_fixture(tmp_path, primaries)
+
+    with pytest.raises(ValueError, match="frozen"):
+        sv.main(
+            [
+                "--collect",
+                "--manifests-from",
+                str(drive_dir),
+                "--report-dir",
+                str(frozen_dir),
+                "--summary-out",
+                "metrics_qwen3_4b_distilled.json",
+            ]
+        )
+
+    with pytest.raises(ValueError, match="frozen"):
+        sv.main(
+            [
+                "--report-dir",
+                str(frozen_dir),
+                "--table-out",
+                "benchmark_summary.md",
+            ]
+        )
+
+    # Hard refusal on collect_seed_manifests when a source filename is a frozen basename.
+    monkeypatch.setattr(sv, "FROZEN_BASENAMES", sv.FROZEN_BASENAMES | {"manifest.json"})
+    with pytest.raises(ValueError, match="frozen"):
+        sv.collect_seed_manifests(drive_dir, seed_dir=tmp_path / "alt_seed_dir")
+
+    # All three frozen metrics_*.json in frozen_dir remain byte-identical.
+    for name, digest in frozen_digests.items():
+        assert hashlib.sha256((frozen_dir / name).read_bytes()).hexdigest() == digest
+
+
+def test_seed_variance_clobbering_hazard_demonstrated_and_prevented_by_collect(
+    tmp_path: Path,
+) -> None:
+    """Task 3: proves in throwaway copies (never touching real reports/llm_distillation/) that
+    an uncollected seed metrics file causes `eval_harness.append_additive_diagnostics_to_metrics`
+    to overwrite `majority_baselines.*.best_model_run` / `best_model_pct` inside the frozen
+    metrics JSONs, and that running `collect_seed_outputs` first prevents the clobbering."""
+    import hashlib
+    import shutil
+
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    frozen_metric_names = (
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+    )
+
+    def _setup_copy(subdir: str) -> tuple[Path, dict[str, str]]:
+        d = tmp_path / subdir
+        d.mkdir(parents=True, exist_ok=True)
+        digests: dict[str, str] = {}
+        for item in DEFAULT_REPORT_DIR.iterdir():
+            if item.is_file():
+                dst = d / item.name
+                shutil.copy2(item, dst)
+                if item.name in frozen_metric_names:
+                    digests[item.name] = hashlib.sha256(dst.read_bytes()).hexdigest()
+        # Plant a synthetic seed999 metrics file with an implausibly high score.
+        seed999 = json.loads((d / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
+        seed999["run_label"] = "qwen3_4b_distilled_seed999"
+        seed999["primary_agreement_pct"] = 98.31
+        seed999["by_task"]["task_a_disclosure"]["primary_agreement_pct"] = 100.0
+        (d / "metrics_qwen3_4b_distilled_seed999.json").write_text(
+            json.dumps(seed999, indent=2), encoding="utf-8"
+        )
+        return d, digests
+
+    # 1. Without --collect: append_additive_diagnostics_to_metrics clobbers the frozen copies.
+    unquarantined, before_digests = _setup_copy("unquarantined")
+    before_dist = json.loads((unquarantined / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
+    assert before_dist["majority_baselines"]["overall"]["primary"]["best_model_run"] == "qwen3_4b_distilled"
+    assert before_dist["majority_baselines"]["overall"]["primary"]["best_model_pct"] == 84.75
+
+    eh.append_additive_diagnostics_to_metrics(unquarantined)
+
+    after_dist = json.loads((unquarantined / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
+    assert after_dist["majority_baselines"]["overall"]["primary"]["best_model_run"] == "qwen3_4b_distilled_seed999"
+    assert after_dist["majority_baselines"]["overall"]["primary"]["best_model_pct"] == 98.31
+    assert (
+        hashlib.sha256((unquarantined / "metrics_qwen3_4b_distilled.json").read_bytes()).hexdigest()
+        != before_digests["metrics_qwen3_4b_distilled.json"]
+    )
+
+    # 2. With collect_seed_outputs first: all three frozen copies remain byte-identical.
+    quarantined, q_digests = _setup_copy("quarantined")
+    moved = sv.collect_seed_outputs(frozen_dir=quarantined, seed_dir=quarantined / "seed_variance")
+    assert len(moved) == 1
+    eh.append_additive_diagnostics_to_metrics(quarantined)
+    for name, expected_sha in q_digests.items():
+        assert hashlib.sha256((quarantined / name).read_bytes()).hexdigest() == expected_sha
+    clean_dist = json.loads((quarantined / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
+    assert clean_dist["majority_baselines"]["overall"]["primary"]["best_model_run"] == "qwen3_4b_distilled"
+    assert clean_dist["majority_baselines"]["overall"]["primary"]["best_model_pct"] == 84.75

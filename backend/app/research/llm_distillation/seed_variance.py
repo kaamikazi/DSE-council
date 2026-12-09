@@ -37,7 +37,9 @@ from __future__ import annotations
 import json
 import math
 import re
+import shutil
 import statistics
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -45,11 +47,13 @@ from .corpus_builder import REPO_ROOT
 
 FROZEN_REPORT_DIR = REPO_ROOT / "reports" / "llm_distillation"
 # Seed outputs are quarantined in a subdirectory. They must NOT sit beside the frozen
-# metrics_*.json: eval_harness.backfill_additive_metrics globs `metrics_*.json` and feeds
-# every match into compute_majority_baselines, then writes the result back. A seed file left
-# in the frozen directory would therefore rewrite `best_model_run` / `best_model_pct` inside
-# the frozen metrics on the next `--render-only`, and add seed rows to benchmark_summary.md.
+# metrics_*.json: eval_harness.append_additive_diagnostics_to_metrics globs `metrics_*.json`
+# and feeds every match into compute_majority_baselines, then writes the result back. A seed
+# file left in the frozen directory would therefore rewrite `best_model_run` / `best_model_pct`
+# inside the frozen metrics on the next `--render-only` (and in fact at the end of
+# `evaluate_ollama_model`), and add seed rows to benchmark_summary.md.
 SEED_DIR = FROZEN_REPORT_DIR / "seed_variance"
+DRIVE_SEED_VARIANCE_PATH = "DSE_AutoTrader_Distillation/seed_variance"
 
 # Names that must never be overwritten by this module.
 FROZEN_BASENAMES = frozenset(
@@ -329,9 +333,10 @@ def collect_seed_outputs(
     """Move seed-labelled eval outputs out of the frozen report directory.
 
     `eval_harness` always writes to `reports/llm_distillation`, so a scored seed lands beside
-    the frozen artifacts. Left there it would be picked up by `backfill_additive_metrics`'s
-    `metrics_*.json` glob and silently rewrite the frozen baselines. This moves only files
-    whose name carries a `_seed<n>` suffix, and refuses any frozen basename outright.
+    the frozen artifacts. Left there it would be picked up by
+    `append_additive_diagnostics_to_metrics`'s `metrics_*.json` glob and silently rewrite the
+    frozen baselines. This moves only files whose name carries a `_seed<n>` suffix, and refuses
+    any frozen basename outright.
     """
     seed_dir.mkdir(parents=True, exist_ok=True)
     moved: list[tuple[Path, Path]] = []
@@ -343,9 +348,54 @@ def collect_seed_outputs(
             if not re.search(r"_seed\d+\.(json|jsonl)$", src.name):
                 raise ValueError(f"Refusing to move {src.name}: no _seed<n> suffix")
             dest = seed_dir / src.name
+            _assert_not_frozen(dest)
             src.replace(dest)
             moved.append((src, dest))
     return moved
+
+
+def collect_seed_manifests(
+    src_dir: Path, seed_dir: Path = SEED_DIR
+) -> list[tuple[Path, Path]]:
+    """Copy per-seed `seed_<n>/manifest.json` files from Drive (or a local copy) into `seed_dir`.
+
+    Copies rather than moves so the Drive copy remains the original provenance record.
+    Applies the same frozen-basename refusals as `collect_seed_outputs`, and refuses to
+    overwrite an existing destination manifest whose contents differ (identical content is
+    a no-op).
+    """
+    if not src_dir.is_dir():
+        raise FileNotFoundError(
+            f"Manifest source directory does not exist: {src_dir}. "
+            f"Pass `--manifests-from` pointing to a local copy of `{DRIVE_SEED_VARIANCE_PATH}`."
+        )
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[tuple[Path, Path]] = []
+    for child in sorted(src_dir.glob("seed_*")):
+        if not child.is_dir():
+            continue
+        match = MANIFEST_DIR_RE.match(child.name)
+        if match is None:
+            continue
+        seed = int(match.group(1))
+        src = child / "manifest.json"
+        if not src.is_file():
+            continue
+        if src.name in FROZEN_BASENAMES:
+            raise ValueError(f"Refusing to copy frozen artifact {src.name}")
+        dest = seed_dir / f"seed_{seed}" / "manifest.json"
+        _assert_not_frozen(dest)
+        if dest.exists():
+            if src.resolve() == dest.resolve() or src.read_bytes() == dest.read_bytes():
+                continue
+            raise FileExistsError(
+                f"Refusing to overwrite existing manifest {dest} with differing source {src}. "
+                "Resolve the discrepancy manually rather than silently clobbering provenance."
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        copied.append((src, dest))
+    return copied
 
 
 def aggregate(
@@ -364,10 +414,11 @@ def aggregate(
         missing_str = ", ".join(str(s) for s in missing_manifests)
         raise FileNotFoundError(
             f"Missing training manifest.json for seed(s): [{missing_str}] in {report_dir}. "
-            "Copy each seed's manifest.json out of Google Drive into "
-            "`<seed_dir>/seed_<n>/manifest.json` (or `<seed_dir>/manifest_seed<n>.json`) "
-            "so R8/R9 provenance travels with the numbers. Set REQUIRE_MANIFESTS = False "
-            "(or pass require_manifests=False) only for a deliberate exception."
+            f"Re-run with `--manifests-from <dir>` pointing to your local copy of Google Drive "
+            f"`{DRIVE_SEED_VARIANCE_PATH}` (containing `seed_<n>/manifest.json`), or copy each "
+            f"`seed_<n>/manifest.json` into `{report_dir}` so R8/R9 provenance travels with the "
+            "numbers. Pass `--allow-missing-manifests` (or set REQUIRE_MANIFESTS = False / "
+            "require_manifests=False) only for a deliberate exception."
         )
 
     # R8 - configuration parity gate: admit only seeds matching the frozen training procedure.
@@ -525,6 +576,9 @@ def aggregate(
         "n_seeds_admitted": len(admitted_seeds),
         "admitted_seeds": admitted_seeds,
         "excluded_seeds": excluded_seeds,
+        "require_manifests": enforce_manifests,
+        "manifest_override_used": not enforce_manifests,
+        "missing_manifests": missing_manifests,
         "hardware": hardware_summary,
         "procedure": procedure_summary,
         "reference_seed": REFERENCE_SEED,
@@ -674,15 +728,28 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
+        "--report-dir",
+        default=str(FROZEN_REPORT_DIR),
+        help="Report directory holding frozen outputs and newly scored seed files to collect "
+        "(default: %(default)s)",
+    )
+    parser.add_argument(
         "--seed-dir",
-        default=str(SEED_DIR),
-        help="Quarantined directory holding the per-seed metrics/preds (default: %(default)s)",
+        default=None,
+        help="Quarantined directory holding per-seed metrics/preds/manifests "
+        "(default: <report-dir>/seed_variance)",
     )
     parser.add_argument(
         "--collect",
         action="store_true",
-        help="First move any seed-labelled eval outputs out of the frozen report directory "
-        "into the seed directory. Run this after scoring each seed.",
+        help="First move any seed-labelled eval outputs out of --report-dir into --seed-dir. "
+        "Run this after scoring each seed.",
+    )
+    parser.add_argument(
+        "--manifests-from",
+        default=None,
+        help="Google Drive folder (or local copy of DSE_AutoTrader_Distillation/seed_variance) "
+        "containing seed_<n>/manifest.json files to copy into --seed-dir.",
     )
     parser.add_argument(
         "--allow-missing-manifests",
@@ -693,41 +760,58 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--table-out", default="seed_variance_table.md")
     args = parser.parse_args(argv)
 
-    report_dir = Path(args.seed_dir)
+    frozen_dir = Path(args.report_dir)
+    seed_dir = Path(args.seed_dir) if args.seed_dir is not None else (frozen_dir / "seed_variance")
+
     if args.collect:
-        moved = collect_seed_outputs(seed_dir=report_dir)
+        moved = collect_seed_outputs(frozen_dir=frozen_dir, seed_dir=seed_dir)
         for src, dest in moved:
             print(f"moved {src.name} -> {dest.parent.name}/")
         if not moved:
             print("Nothing to collect: no seed-labelled files in the frozen report directory.")
-    report_dir.mkdir(parents=True, exist_ok=True)
-    summary_path = report_dir / args.summary_out
-    table_path = report_dir / args.table_out
+
+    if args.manifests_from is not None:
+        copied = collect_seed_manifests(Path(args.manifests_from), seed_dir=seed_dir)
+        for src, dest in copied:
+            print(f"copied {src} -> {dest}")
+        if not copied:
+            print(f"No new manifests copied from {args.manifests_from}.")
+
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = seed_dir / args.summary_out
+    table_path = seed_dir / args.table_out
     _assert_not_frozen(summary_path)
     _assert_not_frozen(table_path)
 
-    summary = aggregate(
-        report_dir,
-        require_manifests=(False if args.allow_missing_manifests else None),
-    )
+    try:
+        summary = aggregate(
+            seed_dir,
+            require_manifests=(False if args.allow_missing_manifests else None),
+        )
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     if summary["n_seeds_completed"] == 0:
         print(
-            f"No per-seed metrics found in {report_dir}. Expected files named "
+            f"No per-seed metrics found in {seed_dir}. Expected files named "
             "metrics_qwen3_4b_distilled_seed<n>.json, produced by running eval_harness "
             "against each seed's GGUF with --label qwen3_4b_distilled_seed<n>, then moved "
             "here with --collect."
         )
         return 1
 
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    table_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(
-        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8", newline="\n"
     )
     table = render_markdown(summary)
-    table_path.write_text(table, encoding="utf-8")
+    table_path.write_text(table, encoding="utf-8", newline="\n")
     print(table)
     print(f"Wrote {summary_path}")
     print(f"Wrote {table_path}")
-    return 0
+    return 0 if summary["n_seeds_admitted"] > 0 else 2
 
 
 if __name__ == "__main__":
