@@ -105,6 +105,39 @@ to pin back to. The seed notebook records versions in every per-seed manifest. C
 this arm measures seed variance **within one library set**, and seed 42 is an *approximate*
 reproduction of the frozen run, not an exact one.
 
+The first real execution (2026-12-09, Tesla T4) turned that abstract caveat into two
+concrete, named defects, both now guarded in the notebook:
+
+- **Example packing defaults ON in current Unsloth/TRL.** It packed 223 documents into 129
+  rows, silently recomputed `gradient_accumulation_steps` from **4 to 2**, and moved the run
+  to **90 optimizer steps**. That is a different training procedure, not a different seed,
+  and it would have been folded into the reported sd. `FROZEN['packing'] = False` fixes it,
+  and a drift guard now raises **before** training if batch size, accumulation, packing, row
+  count or step count departs from the frozen values, or if an earlier seed trained for a
+  different number of steps. `ALLOW_CONFIG_DRIFT` exists only for deliberately measuring a
+  different configuration.
+- **The step count is 81, not 84, and the 11 dropped rows are a property of the corpus.**
+  With packing off, Unsloth still removes 10 of 223 train rows and 1 of 46 val rows whose
+  labels are entirely `-100`. These are exactly the 10 longest train rows and the longest val
+  row, all `task_b_watchtower_triage` — dense JSON diagnostic records exceeding
+  `max_seq_length = 3072`, so truncation strips the assistant turn. The drop is deterministic
+  at this sequence length, identical across seeds, and those rows contribute no gradient
+  under any library version. The run is therefore `ceil(213 / 8) × 3 = 81` optimizer steps.
+  Whether the frozen run saw 213/81 (rows filtered) or 223/84 (rows kept as all-`-100`) is
+  unrecoverable and does not change what the model learned. The guard accepts either and
+  requires the step count to be the arithmetic consequence of the row count actually used,
+  and to be **the same for all five seeds** — which is the condition the sd depends on.
+- **`warmup_ratio` was renamed to `warmup_steps`.** Passing the ratio to the new API forwards
+  `0.06` as a *step count* — effectively no warmup. The notebook now detects which keyword the
+  installed version accepts and converts to `warmup_steps = round(0.06 × 84) = 5` when needed.
+
+**Hardware must be held constant across seeds.** A T4 has no bf16 and trains in fp16; an L4
+or A100 trains in bf16. Splitting seeds across both would fold a dtype difference into the
+standard deviation, where it would read as seed noise. Each manifest records GPU and dtype,
+and the notebook warns when a seed's hardware differs from seeds already completed. Observed
+cost on a T4: ~29 min training plus ~22 min merge and GGUF conversion, so 50–60 min per seed
+and roughly 5 hours for five.
+
 ### 5.2 Pre-registered interpretation rules
 
 | # | Rule |
