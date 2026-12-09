@@ -160,68 +160,49 @@ and roughly 5 hours for five.
 
 *Pending. No seed has been trained or scored.*
 
-To populate (numbered operator sequence — **do not skip step 3**):
+To populate (numbered operator sequence — **pass `--report-dir` on every seed run and do not skip step 3**):
 
 1. **Train on Colab Pro:** run `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb`. It writes each seed's Q4_K_M GGUF, deployed-parity `Modelfile`, and `manifest.json` under Google Drive `DSE_AutoTrader_Distillation/seed_variance/seed_<n>/`.
-2. **Download GGUFs and manifests, then score each seed locally** from `backend/`:
+2. **Download GGUFs and manifests, then score each seed directly into the quarantine directory** from `backend/`:
    - Keep a local copy of `DSE_AutoTrader_Distillation/seed_variance/` (preserving each `seed_<n>/manifest.json` intact — `seed_variance` copies rather than moves them).
-   - **STOP — step 2 is blocked until `eval_harness.py` is fixed.** Running the scoring
-     command below as the code currently stands *will* rewrite the frozen metrics before
-     step 3 can quarantine anything, because `evaluate_ollama_model()` resolves
-     `report_dir = repo_root / "reports" / "llm_distillation"` internally (it accepts no
-     `report_dir` argument) and calls `render_comparison_markdown()` on the line right
-     after it writes `metrics_{run_label}.json`. That call runs
-     `append_additive_diagnostics_to_metrics()`, which globs `metrics_*.json`, recomputes
-     `majority_baselines` across every file it finds, and writes each one back. The
-     quarantine in step 3 therefore cannot run in time: the damage happens inside the
-     scoring call. Give `eval_harness` a `report_dir` parameter and a `--report-dir`
-     option (or a `--no-render` flag) and point seed runs at
-     `reports/llm_distillation/seed_variance/` before scoring any seed. Verified
-     behaviour, not a theoretical risk — see the demonstration below.
-   - If a seed has already been scored into the frozen directory, recover with
-     `git restore reports/llm_distillation/metrics_qwen3_4b_*.json` and confirm the three
-     SHA-256 values in §1 before continuing. `--collect` does not undo a rewrite that has
-     already happened.
-   - Once that is done, register and score each seed's GGUF through Ollama:
+   - Register each seed's GGUF through Ollama and score it with `--report-dir` pointing at `reports/llm_distillation/seed_variance/` (from `backend/`, that relative path is `..\reports\llm_distillation\seed_variance`):
 
 ```powershell
 ollama create dse-watchtower-qwen3-4b-seed101 -f Modelfile
 ```
 
 ```powershell
-python -m app.research.llm_distillation.eval_harness --model dse-watchtower-qwen3-4b-seed101 --label qwen3_4b_distilled_seed101 --no-think-flag
+python -m app.research.llm_distillation.eval_harness --model dse-watchtower-qwen3-4b-seed101 --label qwen3_4b_distilled_seed101 --no-think-flag --report-dir ..\reports\llm_distillation\seed_variance
 ```
 
-3. **Quarantine seed outputs, ingest manifests, and aggregate** from `backend/` using `--collect` together with `--manifests-from`:
+   - With `--report-dir`, quarantine is enforced **at write time** rather than by a later move: `eval_harness` writes `preds_<label>.jsonl`, `metrics_<label>.json`, and its additive diagnostics (`task_b_attention_label_matches_rule_pct` and seed-only `majority_baselines`, plus a local quarantine `benchmark_summary.md` and `task_b_attention_divergence_breakdown.json`) strictly inside `reports/llm_distillation/seed_variance/`. Running the additive pass inside the quarantine directory is mandatory so `task_b_attention_label_matches_rule_pct` is populated for R4 and R7, while the frozen `reports/llm_distillation/` files are never touched.
+   - If a seed was already scored the old way (without `--report-dir`, landing in `reports/llm_distillation/`), recover with `git restore reports/llm_distillation/metrics_qwen3_4b_*.json` and confirm the three SHA-256 values in §1 before continuing. `--collect` does not undo a rewrite that has already happened.
+
+3. **Run `--collect --manifests-from` and aggregate** from `backend/`:
 
 ```powershell
 python -m app.research.llm_distillation.seed_variance --collect --manifests-from "<local-path-to>\DSE_AutoTrader_Distillation\seed_variance"
 ```
 
-   - **Manifest ingestion is mandatory (`REQUIRE_MANIFESTS = True`), not optional.** `collect_seed_manifests()` copies (never moves) each `seed_<n>/manifest.json` from the `--manifests-from` folder into `reports/llm_distillation/seed_variance/seed_<n>/manifest.json`, refuses any frozen basename, and raises rather than silently overwriting a differing existing manifest (identical content is a no-op). Running `--collect` without `--manifests-from` when manifests are absent fails with a non-zero exit telling the operator the `--manifests-from` flag and Drive path (`DSE_AutoTrader_Distillation/seed_variance`); `--allow-missing-manifests` exists only for a deliberate exception and records `manifest_override_used: true` in the summary JSON.
+   - **Manifest ingestion is mandatory (`REQUIRE_MANIFESTS = True`), not optional.** `collect_seed_manifests()` copies (never moves) each `seed_<n>/manifest.json` from the `--manifests-from` folder into `reports/llm_distillation/seed_variance/seed_<n>/manifest.json`, refuses any frozen basename, and raises rather than silently overwriting a differing existing manifest (identical content is a no-op). Running without `--manifests-from` when manifests are absent fails with a non-zero exit telling the operator the `--manifests-from` flag and Drive path (`DSE_AutoTrader_Distillation/seed_variance`); `--allow-missing-manifests` exists only for a deliberate exception and records `manifest_override_used: true` in the summary JSON.
+   - With `--report-dir` enforcing quarantine at write time in step 2, `--collect` acts as a **safety net** rather than the primary quarantine mechanism: if any `_seed<n>` file was accidentally written to `reports/llm_distillation/`, `--collect` sweeps it into `seed_variance/` (ignoring frozen basenames and any local `benchmark_summary.md` inside `seed_variance/`).
 
-> **Why `--collect` is mandatory, not cosmetic (and one remaining `eval_harness.py` timing hazard).**
-> `eval_harness` writes every run into `reports/llm_distillation` with no option to redirect it,
-> so a scored seed lands beside the frozen artifacts.
-> `eval_harness.append_additive_diagnostics_to_metrics` (called by `render_comparison_markdown`)
-> globs **`metrics_*.json`** and feeds every match into `compute_majority_baselines`, then
-> **writes the result back to each file**. A seed metrics file left in that directory would
-> therefore rewrite `majority_baselines.*.best_model_run` and `best_model_pct` *inside the frozen
-> `metrics_qwen3_4b_distilled.json`* on the next `--render-only`, and add five seed rows to
-> `benchmark_summary.md` (demonstrated on a throwaway copy in
-> `test_seed_variance_clobbering_hazard_demonstrated_and_prevented_by_collect`). `--collect`
-> moves the seed-labelled files into `reports/llm_distillation/seed_variance/` before that can
-> happen; it touches only filenames carrying a `_seed<n>` suffix and hard-refuses every frozen
-> basename. Run it after scoring, and do not run `eval_harness --render-only` while seed files
-> sit in the frozen directory.
->
-> **Important timing caveat before scoring a real seed:** `eval_harness.evaluate_ollama_model()`
-> itself calls `render_comparison_markdown(report_dir, ...)` at line 322 immediately after
-> writing `metrics_<run_label>.json`, which invokes `append_additive_diagnostics_to_metrics`
-> *before* the operator can run `seed_variance --collect`. Before running step 2 against real
-> seed GGUFs, either add a `--report-dir` / `--no-render` option to `eval_harness.py` or run
-> step 2 against a separate output directory so the frozen `reports/llm_distillation/` files are
-> not touched during scoring.
+> **Why quarantine is mandatory, not cosmetic.**
+> `eval_harness.append_additive_diagnostics_to_metrics` (called inside `render_comparison_markdown`
+> at the end of every `evaluate_ollama_model` run and on `--render-only`) globs
+> **`metrics_*.json`** in its target `report_dir`, feeds every match into
+> `compute_majority_baselines`, and **writes the result back to each file**. A seed metrics file
+> written into `reports/llm_distillation/` would therefore rewrite
+> `majority_baselines.*.best_model_run` and `best_model_pct` *inside the frozen
+> `metrics_qwen3_4b_distilled.json`* immediately during scoring (and add seed rows to the frozen
+> `benchmark_summary.md`; demonstrated on a throwaway copy in
+> `test_seed_variance_clobbering_hazard_demonstrated_and_prevented_by_collect`). Passing
+> `--report-dir ..\reports\llm_distillation\seed_variance` enforces quarantine at write time so
+> the additive pass runs strictly over seed files inside `seed_variance/` (preserving
+> `task_b_attention_label_matches_rule_pct` for R4/R7 without touching frozen baselines). Keep
+> `--collect` in step 3 as a safety net, never run `eval_harness` against `reports/llm_distillation/`
+> for a seed, and if a seed was ever scored there the old way, recover with
+> `git restore reports/llm_distillation/metrics_qwen3_4b_*.json` and re-verify the §1 SHA-256s.
 
 | Metric | Frozen single run (seed 42) | Seed mean | Seed sd [95% CI on sd] | Min | Max | Range | Seeds |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -280,13 +261,14 @@ Seed variance is one of several open issues and the narrowest of them. It does *
 - `backend/app/research/llm_distillation/seed_variance.py` — aggregator implementing R1–R9
   (with `REQUIRE_MANIFESTS = True` enforcing notebook manifest provenance); read-only against
   frozen artifacts and hard-refuses to write any frozen filename.
-- `backend/tests/test_llm_distillation.py` — **R1–R9 and the `main()` CLI are enforced by the
-  test suite**, one test per rule plus CLI, manifest-ingestion, clobbering-hazard, and
-  edge-case guards (24 tests, `-k seed_variance`), so the pre-registration is machine-checked
-  rather than a prose promise. Each was mutation-tested: breaking a rule in the aggregator makes
-  its test fail. The suite also pins the Gate Populated % derivation to the three published
-  figures (8.7 / 0.0 / 100.0) and guards the `--collect` / `--manifests-from` quarantine path
-  against modifying any frozen artifact.
+- `backend/tests/test_llm_distillation.py` — **R1–R9, the `seed_variance` CLI, and `eval_harness --report-dir` quarantine are enforced by the
+  test suite**: 24 `-k seed_variance` tests covering R1–R9, CLI, manifest-ingestion, clobbering-hazard, and
+  edge-case guards, plus 4 `-k eval_harness_` tests verifying write-time `--report-dir` isolation,
+  additive-diagnostic retention (`task_b_attention_label_matches_rule_pct`), `report_dir=None` default
+  resolution, and `--render-only --report-dir` isolation. Each was mutation-tested: breaking a rule or
+  quarantine path makes its test fail. The suite also pins the Gate Populated % derivation to the three
+  published figures (8.7 / 0.0 / 100.0) and guards the `--collect` / `--manifests-from` path against
+  modifying any frozen artifact.
 - `reports/llm_distillation/seed_variance/` *(generated)* — quarantined seed outputs:
   per-seed `metrics_qwen3_4b_distilled_seed<n>.json`, `preds_…jsonl`, and copied notebook
   `seed_<n>/manifest.json` (or `manifest_seed<n>.json`), plus `seed_variance_summary.json`

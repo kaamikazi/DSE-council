@@ -1800,3 +1800,307 @@ def test_seed_variance_clobbering_hazard_demonstrated_and_prevented_by_collect(
     clean_dist = json.loads((quarantined / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8"))
     assert clean_dist["majority_baselines"]["overall"]["primary"]["best_model_run"] == "qwen3_4b_distilled"
     assert clean_dist["majority_baselines"]["overall"]["primary"]["best_model_pct"] == 84.75
+
+
+def _setup_fake_repo_with_frozen_copy(
+    tmp_path: Path,
+    *,
+    copy_frozen_reports: bool = True,
+) -> tuple[Path, Path, dict[str, str]]:
+    """Build an isolated fake repo_root in tmp_path so eval_harness tests (and mutants)
+    cannot read or write the real reports/llm_distillation/ directory."""
+    import hashlib
+    import shutil
+
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+    from app.research.llm_distillation.corpus_builder import REPO_ROOT as REAL_REPO_ROOT
+
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "config").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(
+        REAL_REPO_ROOT / "config" / "watchtower_instrument_master.csv",
+        fake_repo / "config" / "watchtower_instrument_master.csv",
+    )
+    frozen_copy = fake_repo / "reports" / "llm_distillation"
+    frozen_copy.mkdir(parents=True, exist_ok=True)
+    digests: dict[str, str] = {}
+    if copy_frozen_reports:
+        for item in DEFAULT_REPORT_DIR.iterdir():
+            if item.is_file():
+                dst = frozen_copy / item.name
+                shutil.copy2(item, dst)
+                digests[item.name] = hashlib.sha256(dst.read_bytes()).hexdigest()
+    return fake_repo, frozen_copy, digests
+
+
+def _make_fake_ollama_query() -> Any:
+    """Return a deterministic drop-in replacement for eval_harness._query_ollama that
+    echoes each test item's gold_output JSON without touching the network."""
+    from app.research.llm_distillation.corpus_builder import DEFAULT_OUTPUT_DIR
+
+    test_rows = [
+        json.loads(line)
+        for line in (DEFAULT_OUTPUT_DIR / "test.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    by_prompt = {
+        row["messages"][1]["content"]: json.dumps(row["gold_output"], ensure_ascii=False)
+        for row in test_rows
+    }
+
+    def _fake_query(
+        client: Any,
+        *,
+        model: str,
+        messages: list[dict[str, str]],
+        disable_thinking: bool = True,
+        json_schema: dict[str, Any] | None = None,
+    ) -> tuple[str, float]:
+        return by_prompt[messages[-1]["content"]], 12.5
+
+    return _fake_query
+
+
+def test_eval_harness_report_dir_isolates_frozen_baselines_during_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.1: scoring via `main(--report-dir <quarantine>)` runs the full pipeline
+    (monkeypatching only `_query_ollama` and `REPO_ROOT`), leaves all three copied frozen
+    `metrics_*.json` byte-identical, and keeps `collect_seed_outputs` ignoring the
+    quarantine `benchmark_summary.md`."""
+    import hashlib
+
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    frozen_metric_names = (
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+    )
+    real_digests = {
+        name: hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest()
+        for name in (*frozen_metric_names, "benchmark_summary.md")
+    }
+
+    fake_repo, frozen_copy, frozen_digests = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = tmp_path / "quarantine_seed_variance"
+
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+
+    eh.main(
+        [
+            "--model",
+            "fake-seed-model",
+            "--label",
+            "qwen3_4b_distilled_seed101",
+            "--report-dir",
+            str(quarantine_dir),
+            "--no-think-flag",
+        ]
+    )
+
+    # Seed outputs + quarantine benchmark_summary.md land inside quarantine_dir.
+    assert (quarantine_dir / "metrics_qwen3_4b_distilled_seed101.json").is_file()
+    assert (quarantine_dir / "preds_qwen3_4b_distilled_seed101.jsonl").is_file()
+    assert (quarantine_dir / "benchmark_summary.md").is_file()
+
+    # Frozen copy received no seed files and all three metrics_*.json + summary stay byte-identical.
+    assert not (frozen_copy / "metrics_qwen3_4b_distilled_seed101.json").exists()
+    assert not (frozen_copy / "preds_qwen3_4b_distilled_seed101.jsonl").exists()
+    for name in (*frozen_metric_names, "benchmark_summary.md"):
+        assert hashlib.sha256((frozen_copy / name).read_bytes()).hexdigest() == frozen_digests[name]
+
+    # Real reports/llm_distillation/ is also untouched.
+    for name, expected_sha in real_digests.items():
+        assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha
+
+    # Expected consequence: collect_seed_outputs moves only _seed<n> files and leaves
+    # quarantine benchmark_summary.md / task_b_attention_divergence_breakdown.json alone.
+    moved_dest = tmp_path / "collected_dest"
+    moved = sv.collect_seed_outputs(frozen_dir=quarantine_dir, seed_dir=moved_dest)
+    assert sorted(dest.name for _, dest in moved) == [
+        "metrics_qwen3_4b_distilled_seed101.json",
+        "preds_qwen3_4b_distilled_seed101.jsonl",
+    ]
+    assert (quarantine_dir / "benchmark_summary.md").is_file()
+    assert not (moved_dest / "benchmark_summary.md").exists()
+
+
+def test_eval_harness_report_dir_runs_additive_diagnostics_for_seed_metrics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.2 (regression test for the --no-render trap): a seed scored into a quarantine
+    `report_dir` still runs the additive pass inside that directory, populating numeric
+    `task_b_attention_label_matches_rule_pct` and `majority_baselines` so R4/R7 remain intact."""
+    import pytest
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+
+    fake_repo, _, _ = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = tmp_path / "seed_quarantine"
+
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+
+    eh.main(
+        [
+            "--model",
+            "fake-seed-model",
+            "--label",
+            "qwen3_4b_distilled_seed202",
+            "--report-dir",
+            str(quarantine_dir),
+        ]
+    )
+
+    metrics_path = quarantine_dir / "metrics_qwen3_4b_distilled_seed202.json"
+    assert metrics_path.is_file()
+    data = json.loads(metrics_path.read_text(encoding="utf-8"))
+
+    # Must be present and numeric (18/23 = 78.26% when echoing gold_output on Task B).
+    assert "task_b_attention_label_matches_rule_pct" in data
+    rule_pct = data["task_b_attention_label_matches_rule_pct"]
+    assert isinstance(rule_pct, (int, float)) and not isinstance(rule_pct, bool)
+    assert rule_pct == pytest.approx(78.26, abs=0.01)
+
+    # Additive majority_baselines is populated over the quarantine directory's seed runs only.
+    assert isinstance(data.get("majority_baselines"), dict)
+    assert (
+        data["majority_baselines"]["overall"]["primary"]["best_model_run"]
+        == "qwen3_4b_distilled_seed202"
+    )
+    assert data.get("task_b_attention_label_matches_rule_semantics")
+
+    # seed_variance reads the seed metrics cleanly and extracts the numeric rule conformity.
+    loaded = sv.load_seed_metrics(quarantine_dir)
+    assert list(loaded.keys()) == [202]
+    assert sv._dig(loaded[202], "task_b_attention_label_matches_rule_pct") == pytest.approx(
+        78.26, abs=0.01
+    )
+
+
+def test_eval_harness_report_dir_none_preserves_default_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.3: `report_dir=None` (both directly and when `--report-dir` is omitted from CLI)
+    resolves to `repo_root / 'reports' / 'llm_distillation'`, preserving default behaviour."""
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    fake_repo, default_dir, _ = _setup_fake_repo_with_frozen_copy(
+        tmp_path, copy_frozen_reports=False
+    )
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+
+    # Direct API call with report_dir=None.
+    eh.evaluate_ollama_model(
+        model_name="fake-default",
+        run_label="default_direct_check",
+        repo_root=fake_repo,
+        report_dir=None,
+        max_items=3,
+    )
+    assert (default_dir / "metrics_default_direct_check.json").is_file()
+    assert (default_dir / "preds_default_direct_check.jsonl").is_file()
+    assert (default_dir / "benchmark_summary.md").is_file()
+    assert not (DEFAULT_REPORT_DIR / "metrics_default_direct_check.json").exists()
+
+    # CLI call omitting --report-dir.
+    eh.main(
+        [
+            "--model",
+            "fake-default",
+            "--label",
+            "default_cli_check",
+            "--max-items",
+            "3",
+        ]
+    )
+    assert (default_dir / "metrics_default_cli_check.json").is_file()
+    assert (default_dir / "preds_default_cli_check.jsonl").is_file()
+    assert not (DEFAULT_REPORT_DIR / "metrics_default_cli_check.json").exists()
+
+
+def test_eval_harness_render_only_report_dir_isolated_from_real_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Task 2.4: `--render-only --report-dir <tmp>` runs the real renderer and additive
+    diagnostics strictly inside `<tmp>`, without reading from or writing to the frozen/real
+    directory, while bare `--render-only` still resolves to `REPO_ROOT/reports/llm_distillation`."""
+    import hashlib
+    import shutil
+
+    import pytest
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation.adjudication import DEFAULT_REPORT_DIR
+
+    frozen_metric_names = (
+        "metrics_qwen3_4b_distilled.json",
+        "metrics_qwen3_4b_zeroshot.json",
+        "metrics_qwen3_4b_constrained_1shot.json",
+    )
+    real_digests = {
+        name: hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest()
+        for name in (*frozen_metric_names, "benchmark_summary.md")
+    }
+
+    fake_repo, frozen_copy, frozen_digests = _setup_fake_repo_with_frozen_copy(tmp_path)
+
+    # Build an isolated temp report dir with a single seed303 run missing additive fields.
+    tmp_render_dir = tmp_path / "render_only_target"
+    tmp_render_dir.mkdir(parents=True, exist_ok=True)
+    seed_metrics = json.loads(
+        (DEFAULT_REPORT_DIR / "metrics_qwen3_4b_distilled.json").read_text(encoding="utf-8")
+    )
+    seed_metrics["run_label"] = "qwen3_4b_distilled_seed303"
+    seed_metrics.pop("task_b_attention_label_matches_rule_pct", None)
+    seed_metrics.pop("task_b_attention_label_matches_rule_semantics", None)
+    seed_metrics.pop("majority_baselines", None)
+    (tmp_render_dir / "metrics_qwen3_4b_distilled_seed303.json").write_text(
+        json.dumps(seed_metrics, indent=2), encoding="utf-8"
+    )
+    shutil.copy2(
+        DEFAULT_REPORT_DIR / "preds_qwen3_4b_distilled.jsonl",
+        tmp_render_dir / "preds_qwen3_4b_distilled_seed303.jsonl",
+    )
+
+    # Monkeypatch ONLY REPO_ROOT for sandbox isolation; render_comparison_markdown and
+    # append_additive_diagnostics_to_metrics run completely unmodified.
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+
+    eh.main(["--render-only", "--report-dir", str(tmp_render_dir)])
+
+    rendered_md_path = tmp_render_dir / "benchmark_summary.md"
+    assert rendered_md_path.is_file()
+    rendered_md = rendered_md_path.read_text(encoding="utf-8")
+    assert "| `qwen3_4b_distilled_seed303`" in rendered_md
+    # Proves it did not read the frozen runs from the real/default directory.
+    assert "| `qwen3_4b_zeroshot`" not in rendered_md
+    assert "| `qwen3_4b_constrained_1shot`" not in rendered_md
+    assert "| `qwen3_4b_distilled` (`" not in rendered_md
+
+    updated_seed = json.loads(
+        (tmp_render_dir / "metrics_qwen3_4b_distilled_seed303.json").read_text(encoding="utf-8")
+    )
+    assert updated_seed["task_b_attention_label_matches_rule_pct"] == pytest.approx(86.96, abs=0.01)
+    assert (
+        updated_seed["majority_baselines"]["overall"]["primary"]["best_model_run"]
+        == "qwen3_4b_distilled_seed303"
+    )
+
+    # Frozen copy and real reports/llm_distillation/ both stay byte-identical.
+    for name, expected_sha in frozen_digests.items():
+        assert hashlib.sha256((frozen_copy / name).read_bytes()).hexdigest() == expected_sha
+    for name, expected_sha in real_digests.items():
+        assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha
+
+    # Default --render-only (without --report-dir) still targets REPO_ROOT/reports/llm_distillation.
+    (frozen_copy / "benchmark_summary.md").unlink()
+    eh.main(["--render-only"])
+    assert (frozen_copy / "benchmark_summary.md").is_file()
+    for name, expected_sha in real_digests.items():
+        assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha

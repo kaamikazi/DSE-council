@@ -796,8 +796,8 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"No per-seed metrics found in {seed_dir}. Expected files named "
             "metrics_qwen3_4b_distilled_seed<n>.json, produced by running eval_harness "
-            "against each seed's GGUF with --label qwen3_4b_distilled_seed<n>, then moved "
-            "here with --collect."
+            "against each seed's GGUF with --label qwen3_4b_distilled_seed<n> and "
+            f"--report-dir {seed_dir} (or swept here afterwards with --collect)."
         )
         return 1
 

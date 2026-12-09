@@ -218,6 +218,7 @@ def evaluate_ollama_model(
     run_label: str,
     corpus_dir: Path = DEFAULT_OUTPUT_DIR,
     repo_root: Path = REPO_ROOT,
+    report_dir: Path | None = None,
     max_items: int | None = None,
     disable_thinking: bool = True,
     schema_constrained: bool = False,
@@ -233,9 +234,13 @@ def evaluate_ollama_model(
         test_rows = test_rows[:max_items]
 
     exemplars = _load_one_shot_exemplars(corpus_dir) if few_shot else {}
-    report_dir = repo_root / "reports" / "llm_distillation"
-    report_dir.mkdir(parents=True, exist_ok=True)
-    preds_path = report_dir / f"preds_{run_label}.jsonl"
+    target_report_dir = (
+        Path(report_dir)
+        if report_dir is not None
+        else (repo_root / "reports" / "llm_distillation")
+    )
+    target_report_dir.mkdir(parents=True, exist_ok=True)
+    preds_path = target_report_dir / f"preds_{run_label}.jsonl"
 
     existing: dict[str, dict[str, Any]] = {}
     if preds_path.exists():
@@ -316,10 +321,10 @@ def evaluate_ollama_model(
             results.append(rec)
 
     summary = summarize_eval_records(results, run_label=run_label, model_name=model_name)
-    (report_dir / f"metrics_{run_label}.json").write_text(
+    (target_report_dir / f"metrics_{run_label}.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    render_comparison_markdown(report_dir, corpus_dir=corpus_dir, repo_root=repo_root)
+    render_comparison_markdown(target_report_dir, corpus_dir=corpus_dir, repo_root=repo_root)
     return summary
 
 
@@ -1133,11 +1138,21 @@ def render_comparison_markdown(
     return md_path
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate local Ollama student model on held-out test set.")
     parser.add_argument("--model", help="Ollama model name, e.g. qwen3:4b")
     parser.add_argument("--label", help="Run label, e.g. qwen3_4b_zeroshot")
     parser.add_argument("--max-items", type=int, default=None)
+    parser.add_argument(
+        "--report-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Directory for preds_<label>.jsonl, metrics_<label>.json, and benchmark_summary.md "
+            "(default: reports/llm_distillation). Pass reports/llm_distillation/seed_variance "
+            "for seed runs so the additive pass runs inside the quarantine directory."
+        ),
+    )
     parser.add_argument(
         "--no-think-flag",
         action="store_true",
@@ -1158,10 +1173,15 @@ def main() -> None:
         action="store_true",
         help="Regenerate benchmark_summary.md from existing metrics_*.json without running inference",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.render_only:
-        md = render_comparison_markdown(REPO_ROOT / "reports" / "llm_distillation")
+        target_report_dir = (
+            args.report_dir
+            if args.report_dir is not None
+            else (REPO_ROOT / "reports" / "llm_distillation")
+        )
+        md = render_comparison_markdown(target_report_dir, repo_root=REPO_ROOT)
         print(f"Regenerated {md}")
         return
 
@@ -1171,6 +1191,8 @@ def main() -> None:
     summary = evaluate_ollama_model(
         model_name=args.model,
         run_label=args.label,
+        repo_root=REPO_ROOT,
+        report_dir=args.report_dir,
         max_items=args.max_items,
         disable_thinking=not args.no_think_flag,
         schema_constrained=args.schema_constrained,
