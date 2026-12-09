@@ -22,6 +22,14 @@ The interpretation rules this implements are pre-registered in Section 5 of
   R7  Seed 42 is the reproduction check against the frozen run; a mismatch indicates
       library drift (versions are recorded per seed in the notebook manifests) and is
       reported before any other seed is interpreted.
+  R8  Configuration parity: a seed is admitted only if its manifest confirms the frozen
+      training procedure -- empty effective_config.config_drift, packing False or
+      "unsupported", and a (train rows, optimizer steps) pair that is arithmetically
+      consistent with the frozen batch size. Failing seeds are excluded with reasons,
+      never silently dropped and never averaged in. Admitted seeds must additionally all
+      share ONE such pair, or the spread is reported as procedurally mixed.
+  R9  Hardware parity: if admitted seeds span more than one (gpu, dtype) pair, the sd is
+      reported as hardware-confounded.
 """
 
 from __future__ import annotations
@@ -61,6 +69,23 @@ FROZEN_BASENAMES = frozenset(
 
 REFERENCE_SEED = 42
 MIN_SEEDS_FOR_SD = 3
+
+# R8/R9 provenance enforcement. Provenance must travel with the numbers: with this True,
+# aggregate() refuses to score any seed that lacks a notebook manifest.json. Set False (or
+# pass require_manifests=False) only for a deliberate exception.
+REQUIRE_MANIFESTS = True
+
+# Accepted (train rows used by the trainer -> total optimizer steps) pairs.
+#
+# 223 is the frozen train split. 10 of those rows exceed max_seq_length=3072, so truncation
+# strips the assistant turn and every label becomes -100; they are the 10 longest rows, all
+# task_b_watchtower_triage dense-JSON records. Recent Unsloth filters them out before
+# training (213 rows), older versions keep them as all--100 rows (223). Those rows carry no
+# gradient either way, so both are the frozen procedure; only the step count differs, and it
+# is the arithmetic consequence of the row count at the frozen 2 x 4 effective batch:
+#   ceil(213 / 8) * 3 = 81      ceil(223 / 8) * 3 = 84
+# A pair outside this map means packing, a changed tokenizer, or a changed sequence length.
+ACCEPTED_ROWS_TO_STEPS = {223: 84, 213: 81}
 
 # Frozen single-run values, for the seed-42 reproduction check (R7).
 FROZEN_DISTILLED = {
@@ -115,6 +140,8 @@ METRIC_LABELS = [
 ]
 
 SEED_LABEL_RE = re.compile(r"^metrics_qwen3_4b_distilled_seed(\d+)\.json$")
+MANIFEST_DIR_RE = re.compile(r"^seed_(\d+)$")
+MANIFEST_FILE_RE = re.compile(r"^manifest_seed(\d+)\.json$")
 
 
 def _assert_not_frozen(path: Path) -> None:
@@ -174,6 +201,114 @@ def load_seed_metrics(report_dir: Path) -> dict[int, dict[str, Any]]:
     return out
 
 
+def load_seed_manifests(seed_dir: Path) -> dict[int, dict[str, Any]]:
+    """Load per-seed training manifests written by the Colab notebook, keyed by seed.
+
+    Primary layout:  `<seed_dir>/seed_<n>/manifest.json`
+    Fallback layout: `<seed_dir>/manifest_seed<n>.json`
+    If both exist for the same seed, the primary path takes precedence.
+    """
+    manifests: dict[int, dict[str, Any]] = {}
+    if not seed_dir.exists():
+        return manifests
+
+    # Fallback path first so primary overrides it if both exist.
+    for path in sorted(seed_dir.glob("manifest_seed*.json")):
+        match = MANIFEST_FILE_RE.match(path.name)
+        if match is None:
+            continue
+        seed = int(match.group(1))
+        manifests[seed] = json.loads(path.read_text(encoding="utf-8"))
+
+    # Primary path: seed_<n>/manifest.json
+    for child in sorted(seed_dir.glob("seed_*")):
+        if not child.is_dir():
+            continue
+        match = MANIFEST_DIR_RE.match(child.name)
+        if match is None:
+            continue
+        manifest_path = child / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        seed = int(match.group(1))
+        manifests[seed] = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    return manifests
+
+
+def _check_r8_config_parity(manifest: dict[str, Any]) -> list[str]:
+    """Return a list of R8 exclusion reasons for a seed manifest (empty list = admitted)."""
+    reasons: list[str] = []
+    eff = manifest.get("effective_config")
+    if not isinstance(eff, dict):
+        return ["R8: manifest missing effective_config block"]
+
+    drift = eff.get("config_drift")
+    if not isinstance(drift, list):
+        reasons.append(f"R8: effective_config.config_drift missing or not a list ({drift!r})")
+    elif len(drift) > 0:
+        reasons.append(
+            "R8: non-empty effective_config.config_drift ("
+            + "; ".join(str(item) for item in drift)
+            + ")"
+        )
+
+    steps = eff.get("total_optimizer_steps")
+    rows = manifest.get("rows")
+    train_used = rows.get("train_used_by_trainer") if isinstance(rows, dict) else None
+    if isinstance(train_used, bool) or train_used not in ACCEPTED_ROWS_TO_STEPS:
+        reasons.append(
+            f"R8: rows.train_used_by_trainer={train_used!r} not in "
+            f"{sorted(ACCEPTED_ROWS_TO_STEPS)} (packing, or a changed tokenizer "
+            "or max_seq_length)"
+        )
+    else:
+        want = ACCEPTED_ROWS_TO_STEPS[train_used]
+        if isinstance(steps, bool) or steps != want:
+            reasons.append(
+                f"R8: effective_config.total_optimizer_steps={steps!r} != {want} "
+                f"implied by {train_used} train rows at the frozen 2 x 4 batch"
+            )
+
+    packing = eff.get("packing")
+    # Strict identity check for False so integer 0 is not accidentally accepted as False.
+    if not (packing is False or packing == "unsupported"):
+        reasons.append(
+            f"R8: effective_config.packing={packing!r} (must be False or 'unsupported')"
+        )
+
+    return reasons
+
+
+def _check_r8_procedural_parity(
+    manifests: dict[int, dict[str, Any]], admitted: list[int]
+) -> dict[str, Any]:
+    """R8, across seeds: every admitted seed must share one (rows, steps) pair.
+
+    One seed at 213/81 and another at 223/84 differ by three optimizer updates on the same
+    gradient content, so neither is excluded -- but averaging them silently would fold a
+    procedural difference into the sd, so it is surfaced the way R9 surfaces hardware.
+    """
+    pairs: set[tuple[Any, Any]] = set()
+    for seed in admitted:
+        eff = manifests.get(seed, {}).get("effective_config") or {}
+        rows = manifests.get(seed, {}).get("rows") or {}
+        pairs.add((rows.get("train_used_by_trainer"), eff.get("total_optimizer_steps")))
+    sorted_pairs = sorted(pairs, key=lambda pr: (str(pr[0]), str(pr[1])))
+    mixed = len(sorted_pairs) > 1
+    summary: dict[str, Any] = {
+        "pairs": [{"train_rows": r, "total_optimizer_steps": st} for r, st in sorted_pairs],
+        "mixed": mixed,
+    }
+    if mixed:
+        text = ", ".join(f"{r} rows/{st} steps" for r, st in sorted_pairs)
+        summary["warning"] = (
+            f"R8: procedurally mixed - admitted seeds span multiple (rows, steps) pairs "
+            f"({text}); the reported sd mixes a training-length difference with seed noise."
+        )
+    return summary
+
+
 def sd_interval(sd: float, n: int) -> tuple[float, float] | None:
     """Two-sided 95% interval for a sample sd from n observations (chi-square, df = n-1).
 
@@ -213,14 +348,80 @@ def collect_seed_outputs(
     return moved
 
 
-def aggregate(report_dir: Path) -> dict[str, Any]:
+def aggregate(
+    report_dir: Path,
+    *,
+    require_manifests: bool | None = None,
+) -> dict[str, Any]:
     per_seed = load_seed_metrics(report_dir)
     seeds = sorted(per_seed)
     n = len(seeds)
 
+    enforce_manifests = REQUIRE_MANIFESTS if require_manifests is None else bool(require_manifests)
+    manifests = load_seed_manifests(report_dir)
+    missing_manifests = [s for s in seeds if s not in manifests]
+    if enforce_manifests and missing_manifests:
+        missing_str = ", ".join(str(s) for s in missing_manifests)
+        raise FileNotFoundError(
+            f"Missing training manifest.json for seed(s): [{missing_str}] in {report_dir}. "
+            "Copy each seed's manifest.json out of Google Drive into "
+            "`<seed_dir>/seed_<n>/manifest.json` (or `<seed_dir>/manifest_seed<n>.json`) "
+            "so R8/R9 provenance travels with the numbers. Set REQUIRE_MANIFESTS = False "
+            "(or pass require_manifests=False) only for a deliberate exception."
+        )
+
+    # R8 - configuration parity gate: admit only seeds matching the frozen training procedure.
+    admitted_seeds: list[int] = []
+    excluded_seeds: dict[int, list[str]] = {}
+    for seed in seeds:
+        manifest = manifests.get(seed)
+        if manifest is None:
+            # Reachable only when require_manifests is explicitly overridden to False.
+            admitted_seeds.append(seed)
+            continue
+        reasons = _check_r8_config_parity(manifest)
+        if reasons:
+            excluded_seeds[seed] = reasons
+        else:
+            admitted_seeds.append(seed)
+
+    # R8 across seeds - every admitted seed must share one (rows, steps) pair.
+    procedure_summary = _check_r8_procedural_parity(manifests, admitted_seeds)
+
+    # R9 - hardware parity across admitted seeds only.
+    hw_by_admitted: dict[int, dict[str, Any]] = {}
+    distinct_hw_tuples: set[tuple[Any, Any]] = set()
+    for seed in admitted_seeds:
+        manifest = manifests.get(seed)
+        if manifest is None:
+            continue
+        hw = manifest.get("hardware") if isinstance(manifest.get("hardware"), dict) else {}
+        gpu = hw.get("gpu")
+        dtype = hw.get("dtype")
+        hw_by_admitted[seed] = {"gpu": gpu, "dtype": dtype}
+        if gpu is not None or dtype is not None:
+            distinct_hw_tuples.add((gpu, dtype))
+
+    sorted_pairs = sorted(
+        distinct_hw_tuples, key=lambda pair: (str(pair[0] or ""), str(pair[1] or ""))
+    )
+    hw_confounded = len(sorted_pairs) > 1
+    hardware_summary: dict[str, Any] = {
+        "pairs": [{"gpu": g, "dtype": d} for g, d in sorted_pairs],
+        "per_seed": hw_by_admitted,
+        "confounded": hw_confounded,
+    }
+    if hw_confounded:
+        pair_text = ", ".join(f"{g} / {d}" for g, d in sorted_pairs)
+        hardware_summary["warning"] = (
+            f"R9: hardware-confounded — admitted seeds span multiple (gpu, dtype) pairs "
+            f"({pair_text}); the reported sd mixes hardware/precision differences with seed noise."
+        )
+
+    # Every statistic is computed strictly over admitted_seeds.
     metrics: dict[str, Any] = {}
     for key, label in METRIC_LABELS:
-        values = {s: _dig(per_seed[s], key) for s in seeds}
+        values = {s: _dig(per_seed[s], key) for s in admitted_seeds}
         present = {s: v for s, v in values.items() if v is not None}
         entry: dict[str, Any] = {
             "label": label,
@@ -245,7 +446,7 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
             else:
                 entry["sd"] = None
                 entry["sd_suppressed_reason"] = (
-                    f"R6: {len(vals)} seed(s) completed; fewer than {MIN_SEEDS_FOR_SD} "
+                    f"R6: {len(vals)} admitted seed(s); fewer than {MIN_SEEDS_FOR_SD} "
                     "is too few for a meaningful sd."
                 )
             if entry["at_floor_in_frozen_run"]:
@@ -255,9 +456,12 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
                 )
         metrics[key] = entry
 
-    # R7 - seed 42 reproduction check, reported before anything else is interpreted.
-    repro: dict[str, Any] = {"seed_42_present": REFERENCE_SEED in per_seed, "deltas": {}}
-    if REFERENCE_SEED in per_seed:
+    # R7 - seed 42 reproduction check (only when seed 42 is admitted).
+    seed_42_admitted = REFERENCE_SEED in admitted_seeds
+    repro: dict[str, Any] = {"seed_42_present": seed_42_admitted, "deltas": {}}
+    if REFERENCE_SEED in excluded_seeds:
+        repro["seed_42_excluded_reasons"] = excluded_seeds[REFERENCE_SEED]
+    if seed_42_admitted:
         for key, frozen_value in FROZEN_DISTILLED.items():
             got = metrics.get(key, {}).get("per_seed", {}).get(REFERENCE_SEED)
             if got is not None:
@@ -274,7 +478,7 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
             "were never recorded); resolve that before interpreting the other seeds."
         )
 
-    # R5 - does the marginal overall-Primary clearance survive seed variance?
+    # R5 - does the marginal overall-Primary clearance survive seed variance (admitted seeds only)?
     primary = metrics.get("primary_agreement_pct", {})
     clearance: dict[str, Any] = {
         "threshold_pct": OVERALL_PRIMARY_THRESHOLD_PCT,
@@ -304,9 +508,12 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
         else:
             clearance["survives_seed_variance"] = None
             clearance["verdict"] = (
-                "Undetermined: too few seeds for an sd, so the clearance claim can be "
+                "Undetermined: too few admitted seeds for an sd, so the clearance claim can be "
                 "neither confirmed nor withdrawn."
             )
+    elif excluded_seeds:
+        clearance["survives_seed_variance"] = None
+        clearance["verdict"] = "No admitted seeds: all scored seeds were excluded by R8."
     else:
         clearance["survives_seed_variance"] = None
         clearance["verdict"] = "No seed results available."
@@ -315,6 +522,11 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
         "arm": "pillar2_seed_variance",
         "n_seeds_completed": n,
         "seeds_completed": seeds,
+        "n_seeds_admitted": len(admitted_seeds),
+        "admitted_seeds": admitted_seeds,
+        "excluded_seeds": excluded_seeds,
+        "hardware": hardware_summary,
+        "procedure": procedure_summary,
         "reference_seed": REFERENCE_SEED,
         "reproduction_check": repro,
         "overall_primary_clearance": clearance,
@@ -325,24 +537,74 @@ def aggregate(report_dir: Path) -> dict[str, Any]:
             "(reported separately as Wilson 95% CIs), teacher error, the cross-task ticker "
             "overlap, or the open Task B attention_label specification questions."
         ),
-        "rules": "R1-R7, pre-registered in DSE_PILLAR2_FINAL_RESULTS.md Section 5.",
+        "rules": "R1-R9, pre-registered in DSE_PILLAR2_FINAL_RESULTS.md Section 5.",
     }
 
 
 def render_markdown(summary: dict[str, Any]) -> str:
-    n = summary["n_seeds_completed"]
-    seeds = summary["seeds_completed"]
+    n_completed = summary["n_seeds_completed"]
+    admitted = summary.get("admitted_seeds", summary["seeds_completed"])
+    n_admitted = len(admitted)
+    excluded: dict[Any, list[str]] = summary.get("excluded_seeds") or {}
+    hardware: dict[str, Any] = summary.get("hardware") or {}
+    procedure: dict[str, Any] = summary.get("procedure") or {}
+
     lines: list[str] = []
-    lines.append(
-        f"**Seeds completed: {n}** (`{', '.join(str(s) for s in seeds)}`). "
-        f"Reference seed `{summary['reference_seed']}` = the deployed artifact."
-    )
+    if excluded:
+        admitted_str = ", ".join(str(s) for s in admitted) if admitted else "none"
+        lines.append(
+            f"**Seeds admitted: {n_admitted} of {n_completed} scored** (`{admitted_str}`). "
+            f"Reference seed `{summary['reference_seed']}` = the deployed artifact."
+        )
+    else:
+        lines.append(
+            f"**Seeds completed: {n_completed}** (`{', '.join(str(s) for s in admitted)}`). "
+            f"Reference seed `{summary['reference_seed']}` = the deployed artifact."
+        )
     lines.append("")
+
+    if excluded:
+        lines.append("> **Excluded seeds (R8 — configuration parity):**")
+        for seed in sorted(excluded, key=int):
+            reasons = "; ".join(excluded[seed])
+            lines.append(f"> - Seed `{seed}`: {reasons}")
+        lines.append("")
+
+    if n_admitted == 0:
+        lines.append(
+            f"> **No seeds admitted:** 0 of {n_completed} scored seed(s) passed R8 configuration "
+            "parity, so no aggregate statistics or metric table are reported."
+        )
+        lines.append("")
+        cl = summary["overall_primary_clearance"]
+        lines.append(f"**Verdict:** {cl['verdict']}")
+        return "\n".join(lines) + "\n"
+
+    if procedure.get("mixed"):
+        ppairs = procedure.get("pairs") or []
+        ptext = ", ".join(
+            f"`{p['train_rows']} rows / {p['total_optimizer_steps']} steps`" for p in ppairs
+        )
+        lines.append(
+            f"> **R8 — procedurally mixed:** admitted seeds span {ptext}. The spread below "
+            "mixes a training-length difference with seed noise; it is not a clean seed sd."
+        )
+        lines.append("")
+
+    if hardware.get("confounded"):
+        pairs = hardware.get("pairs") or []
+        pair_text = ", ".join(f"`{p['gpu']} / {p['dtype']}`" for p in pairs)
+        lines.append(
+            f"> **Hardware-confounded sd (R9):** admitted seeds span multiple `(gpu, dtype)` "
+            f"pairs ({pair_text}). Reported standard deviations are **hardware-confounded** "
+            "and mix precision/GPU differences with training-seed noise."
+        )
+        lines.append("")
 
     repro = summary["reproduction_check"]
     if not repro["seed_42_present"]:
         lines.append(
-            "> **Reproduction check not available:** seed 42 has not been scored, so there is "
+            "> **Reproduction check not available:** seed 42 has not been admitted, so there is "
             "no check against the frozen run. Interpret the remaining seeds with that gap in mind."
         )
     else:
@@ -354,15 +616,20 @@ def render_markdown(summary: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    if n < MIN_SEEDS_FOR_SD:
+    if n_admitted < MIN_SEEDS_FOR_SD:
         lines.append(
-            f"> **No standard deviations reported (R6):** {n} completed seed(s) is fewer than "
+            f"> **No standard deviations reported (R6):** {n_admitted} admitted seed(s) is fewer than "
             f"{MIN_SEEDS_FOR_SD}. Per-seed values are listed; no spread is claimed."
         )
         lines.append("")
 
+    sd_header = (
+        "Seed sd [95% CI on sd] (hardware-confounded)"
+        if hardware.get("confounded")
+        else "Seed sd [95% CI on sd]"
+    )
     lines.append(
-        "| Metric | Frozen single run (seed 42) | Seed mean | Seed sd [95% CI on sd] | Min | Max | Range | Seeds |"
+        f"| Metric | Frozen single run (seed 42) | Seed mean | {sd_header} | Min | Max | Range | Seeds |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
     for key, _label in METRIC_LABELS:
@@ -417,6 +684,11 @@ def main(argv: list[str] | None = None) -> int:
         help="First move any seed-labelled eval outputs out of the frozen report directory "
         "into the seed directory. Run this after scoring each seed.",
     )
+    parser.add_argument(
+        "--allow-missing-manifests",
+        action="store_true",
+        help="Override REQUIRE_MANIFESTS=True for a deliberate exception when manifests are absent.",
+    )
     parser.add_argument("--summary-out", default="seed_variance_summary.json")
     parser.add_argument("--table-out", default="seed_variance_table.md")
     args = parser.parse_args(argv)
@@ -434,7 +706,10 @@ def main(argv: list[str] | None = None) -> int:
     _assert_not_frozen(summary_path)
     _assert_not_frozen(table_path)
 
-    summary = aggregate(report_dir)
+    summary = aggregate(
+        report_dir,
+        require_manifests=(False if args.allow_missing_manifests else None),
+    )
     if summary["n_seeds_completed"] == 0:
         print(
             f"No per-seed metrics found in {report_dir}. Expected files named "

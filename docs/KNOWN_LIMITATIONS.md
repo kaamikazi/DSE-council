@@ -1,5 +1,54 @@
 # Known Limitations
 
+## Pillar 2 seed-variance provenance gap and unrecoverable frozen-run environment — 2026-12-09
+
+- **Silent training-procedure drift discovered on one discarded T4 run.** The first real
+  Colab execution of `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb`
+  (2026-12-09, Tesla T4) exposed two library-version changes in current Unsloth/TRL that
+  silently altered the training procedure:
+  - **Example packing defaults ON:** 223 training documents were packed into 129 rows,
+    `gradient_accumulation_steps` was silently recomputed from `4` to `2`, and total
+    optimizer steps moved to **90**.
+  - **`warmup_ratio` was renamed to `warmup_steps`:** passing `warmup_ratio=0.06` to the
+    updated API forwarded `0.06` as a step count — yielding effectively zero warmup.
+  - That T4 run was discarded and no seed has been scored through `eval_harness` or
+    admitted to an aggregate.
+- **The 11 dropped rows are a property of the corpus, not of packing — and the real step
+  count is 81, not 84.** A second run with `packing = False` still reported `Removed 10 out
+  of 223` train rows and `1 out of 46` val rows whose labels were entirely `-100`. These are
+  exactly the **10 longest train rows and the single longest val row, all
+  `task_b_watchtower_triage`** — dense JSON diagnostic records that exceed
+  `max_seq_length = 3072`, so truncation strips the assistant turn. The drop is deterministic
+  at this sequence length and identical for every seed, and those rows contribute no gradient
+  under any library version. The frozen procedure is therefore
+  `ceil(213 / (2 × 4)) × 3 = 81` optimizer steps when the rows are filtered, or 84 when a
+  library keeps them. An earlier draft of this entry attributed the drop to packing and
+  treated 84 as the only valid step count; that would have excluded every real seed under R8
+  and left the arm with no statistics at all. R8 now accepts either `213/81` or `223/84`,
+  requires the step count to be the arithmetic consequence of the row count used, and flags
+  the aggregate as **procedurally mixed** if admitted seeds do not all share one pair.
+- **Notebook and aggregator controls added (R8 and R9).** The notebook now pins
+  `FROZEN['packing'] = False`, raises before training on any effective-config drift,
+  converts `warmup_ratio` to `warmup_steps = 5` when needed, and writes `effective_config`
+  and `hardware` to every per-seed `manifest.json`. To close the provenance gap on the
+  aggregation side, **R8 (configuration parity)** and **R9 (hardware parity)** were
+  pre-registered in §5.2 of `docs/research/DSE_PILLAR2_FINAL_RESULTS.md` (after the defect
+  was observed on the discarded run, before any seed was admitted or scored) and enforced
+  in `backend/app/research/llm_distillation/seed_variance.py` with `REQUIRE_MANIFESTS = True`:
+  seeds lacking manifests raise `FileNotFoundError`, seeds failing R8 are excluded with
+  reasons and never averaged in, and mixed `(gpu, dtype)` admitted runs flag the reported
+  sd as `hardware-confounded`.
+- **Unfixable provenance gap on the frozen single run itself.** The frozen deployed run's
+  own effective training configuration was **never recorded**. That it trained **unpacked**
+  is *inferred* from Unsloth printing `"33 steps per epoch, 28 unpacked"` together with the
+  original config's `ceil(223 / (2 × 4)) × 3 = 84`. Whether it ran 84 steps (over-length rows
+  kept as all-`-100`) or 81 (filtered out) is **not recoverable**, and does not change what
+  the model learned, since those rows carry no gradient either way. Its exact library
+  versions, GPU model, and numeric dtype (`fp16` vs. `bf16`) are **unknown and
+  unrecoverable**. Consequently, **seed 42 in the seed-variance arm is an approximate
+  reproduction of the frozen run and cannot be made exact**; any reproduction delta on
+  seed 42 (R7) reflects unrecoverable environment drift as well as RNG effects.
+
 ## Open design decision: Task B `attention_label` specification (two sub-questions) — 2026-12-08
 
 - **Background (what is authoritative vs. prompt-constructed in `backend/app/services/watchtower.py`):**

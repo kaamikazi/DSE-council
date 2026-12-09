@@ -793,8 +793,63 @@ def test_score_against_human_gold_computes_accuracy_teacher_error_kappa_gap_and_
 # ---------------------------------------------------------------------------
 
 
-def _seed_metrics_dir(tmp_path: Path, primary_by_seed: dict[int, float], **overrides) -> Path:
-    """Build a directory of per-seed metrics files from the frozen distilled metrics.
+def _clean_seed_manifest(seed: int, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return a clean notebook manifest matching the frozen 84-step unpacked training config."""
+    manifest: dict[str, Any] = {
+        "seed": seed,
+        "frozen_config": {"packing": False, "per_device_train_batch_size": 2, "gradient_accumulation_steps": 4},
+        "varied": {"random_state": seed, "seed": seed, "data_seed": seed},
+        "library_versions": {"trl": "0.18.0", "unsloth": "2026.1.0"},
+        "trl_api_keys": {"sft_config_seq_key": "max_length", "sft_trainer_tokenizer_key": "processing_class"},
+        "rows": {
+            "train_formatted": 223,
+            "val_formatted": 46,
+            "train_used_by_trainer": 223,
+            "val_used_by_trainer": 46,
+        },
+        "effective_config": {
+            "per_device_train_batch_size": 2,
+            "gradient_accumulation_steps": 4,
+            "steps_per_epoch": 28,
+            "total_optimizer_steps": 84,
+            "packing": False,
+            "warmup": {"warmup_steps": 5},
+            "config_drift": [],
+        },
+        "hardware": {
+            "gpu": "Tesla T4",
+            "bf16_supported": False,
+            "dtype": "fp16",
+            "mismatched_with_earlier_seeds": [],
+        },
+        "train_runtime_sec": 1700.0,
+        "final_train_loss": 0.42,
+        "best_eval_loss": 0.51,
+        "eval_loss_per_epoch": [0.60, 0.53, 0.51],
+        "gguf_file": f"Qwen3-4B-seed{seed}.Q4_K_M.gguf",
+        "proxy_preds_file": f"proxy_preds_seed_{seed}.jsonl",
+        "proxy_comparable_to_frozen_benchmark": False,
+        "wall_clock_sec": 3000.0,
+    }
+    if overrides:
+        for k, v in overrides.items():
+            if isinstance(v, dict) and isinstance(manifest.get(k), dict):
+                manifest[k] = {**manifest[k], **v}
+            else:
+                manifest[k] = v
+    return manifest
+
+
+def _seed_metrics_dir(
+    tmp_path: Path,
+    primary_by_seed: dict[int, float],
+    *,
+    write_manifests: bool = True,
+    manifest_overrides: dict[int, dict[str, Any]] | None = None,
+    manifest_layout: str = "subdir",
+    **overrides,
+) -> Path:
+    """Build a directory of per-seed metrics files (and optional clean manifests) from the frozen distilled metrics.
 
     Only the fields a test needs to vary are overridden; everything else stays at the frozen
     values so the fixtures exercise the same key layout the real harness emits.
@@ -817,6 +872,19 @@ def _seed_metrics_dir(tmp_path: Path, primary_by_seed: dict[int, float], **overr
         (out / f"metrics_qwen3_4b_distilled_seed{seed}.json").write_text(
             json.dumps(data), encoding="utf-8"
         )
+        if write_manifests:
+            m_ov = (manifest_overrides or {}).get(seed)
+            manifest = _clean_seed_manifest(seed, m_ov)
+            if manifest_layout == "flat":
+                (out / f"manifest_seed{seed}.json").write_text(
+                    json.dumps(manifest), encoding="utf-8"
+                )
+            else:
+                sdir = out / f"seed_{seed}"
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / "manifest.json").write_text(
+                    json.dumps(manifest), encoding="utf-8"
+                )
     return out
 
 
@@ -1095,3 +1163,301 @@ def test_seed_variance_gate_populated_derivation_reproduces_published_values() -
         assert got == expected, f"{label}: derived {got}, published {expected}"
 
     assert derive_gate_populated_pct(DEFAULT_REPORT_DIR, "no_such_run") is None
+
+
+def test_seed_variance_r8_excludes_packed_seed_and_averages_admitted_only(tmp_path: Path) -> None:
+    """R8: a packed seed (packing=True, 90 steps, 119 rows) is excluded with reasons and
+    never enters mean, sd, sd interval, min, max, range, or the R5 clearance test.
+    Also verifies fallback `manifest_seed<n>.json` loading in `load_seed_manifests`.
+    """
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 81.36, 202: 86.44, 303: 50.00}
+    packed_manifest = {
+        "rows": {"train_used_by_trainer": 119},
+        "effective_config": {
+            "total_optimizer_steps": 90,
+            "packing": True,
+            "config_drift": [],
+        },
+    }
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        primaries,
+        manifest_overrides={303: packed_manifest},
+        manifest_layout="flat",
+    )
+    manifests = sv.load_seed_manifests(seed_dir)
+    assert sorted(manifests) == [42, 101, 202, 303]
+
+    summary = sv.aggregate(seed_dir)
+    assert summary["admitted_seeds"] == [42, 101, 202]
+    assert list(summary["excluded_seeds"].keys()) == [303]
+    reasons_text = " | ".join(summary["excluded_seeds"][303])
+    # 119 rows is not an accepted row count at all, so the reason names the row count and
+    # the accepted set; the step count is not reported because the pair never gets that far.
+    assert "119" in reasons_text
+    assert "213" in reasons_text and "223" in reasons_text
+    assert "packing" in reasons_text
+
+    admitted_vals = [84.75, 81.36, 86.44]
+    entry = summary["metrics"]["primary_agreement_pct"]
+    expected_mean = round(statistics.mean(admitted_vals), 4)
+    expected_sd = round(statistics.stdev(admitted_vals), 4)
+    assert entry["n_seeds"] == 3
+    assert set(entry["per_seed"].keys()) == {42, 101, 202}
+    assert entry["mean"] == expected_mean
+    assert entry["sd"] == expected_sd
+    assert entry["min"] == 81.36
+    assert entry["max"] == 86.44
+    assert entry["range_pp"] == round(86.44 - 81.36, 4)
+    assert summary["overall_primary_clearance"]["seed_mean_pct"] == expected_mean
+
+    md = sv.render_markdown(summary)
+    assert "Excluded seeds (R8" in md
+    assert "Seed `303`" in md
+    assert "packing" in md
+
+
+def test_seed_variance_r8_excludes_seed_with_non_empty_config_drift(tmp_path: Path) -> None:
+    """R8: non-empty `effective_config.config_drift` excludes a seed even if steps/rows/packing look clean."""
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 83.05, 202: 40.00, 303: 86.44}
+    drifted = {
+        "effective_config": {
+            "config_drift": ["gradient_accumulation_steps 2 != 4"],
+        }
+    }
+    summary = sv.aggregate(
+        _seed_metrics_dir(tmp_path, primaries, manifest_overrides={202: drifted})
+    )
+    assert summary["admitted_seeds"] == [42, 101, 303]
+    assert list(summary["excluded_seeds"].keys()) == [202]
+    assert any("gradient_accumulation_steps 2 != 4" in r for r in summary["excluded_seeds"][202])
+
+    entry = summary["metrics"]["primary_agreement_pct"]
+    assert entry["mean"] == round(statistics.mean([84.75, 83.05, 86.44]), 4)
+    assert 202 not in entry["per_seed"]
+
+
+def test_seed_variance_r8_admits_seed_with_packing_unsupported(tmp_path: Path) -> None:
+    """R8: older TRL versions that lack a `packing` option record `packing: 'unsupported'` and are admitted."""
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 83.05, 202: 86.44}
+    summary = sv.aggregate(
+        _seed_metrics_dir(
+            tmp_path,
+            primaries,
+            manifest_overrides={101: {"effective_config": {"packing": "unsupported"}}},
+        )
+    )
+    assert summary["admitted_seeds"] == [42, 101, 202]
+    assert summary["excluded_seeds"] == {}
+    entry = summary["metrics"]["primary_agreement_pct"]
+    assert entry["n_seeds"] == 3
+    assert entry["mean"] == round(statistics.mean(primaries.values()), 4)
+    assert entry["sd"] is not None
+
+
+def test_seed_variance_r9_flags_hardware_confounded_sd_across_mixed_gpus(tmp_path: Path) -> None:
+    """R9: mixing (Tesla T4, fp16) and (NVIDIA L4, bf16) among admitted seeds marks sd as hardware-confounded."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    primaries = {42: 84.75, 101: 83.05, 202: 86.44, 303: 84.75}
+    mixed_hw = {
+        202: {"hardware": {"gpu": "NVIDIA L4", "bf16_supported": True, "dtype": "bf16"}},
+        303: {"hardware": {"gpu": "NVIDIA L4", "bf16_supported": True, "dtype": "bf16"}},
+    }
+    mixed_summary = sv.aggregate(
+        _seed_metrics_dir(tmp_path / "mixed", primaries, manifest_overrides=mixed_hw)
+    )
+    hw = mixed_summary["hardware"]
+    assert hw["confounded"] is True
+    assert hw["pairs"] == [
+        {"gpu": "NVIDIA L4", "dtype": "bf16"},
+        {"gpu": "Tesla T4", "dtype": "fp16"},
+    ]
+    assert "hardware-confounded" in hw["warning"]
+    md_mixed = sv.render_markdown(mixed_summary)
+    assert "hardware-confounded" in md_mixed.lower()
+    assert "NVIDIA L4 / bf16" in md_mixed and "Tesla T4 / fp16" in md_mixed
+
+    # Homogeneous hardware must NOT trip R9.
+    same_summary = sv.aggregate(_seed_metrics_dir(tmp_path / "same", primaries))
+    assert same_summary["hardware"]["confounded"] is False
+    assert same_summary["hardware"]["pairs"] == [{"gpu": "Tesla T4", "dtype": "fp16"}]
+    assert "hardware-confounded" not in sv.render_markdown(same_summary).lower()
+
+
+def test_seed_variance_require_manifests_raises_and_override_works(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """REQUIRE_MANIFESTS=True raises when any metrics file lacks a manifest; both overrides work."""
+    import pytest
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    assert sv.REQUIRE_MANIFESTS is True
+    seed_dir = _seed_metrics_dir(tmp_path, {42: 84.75, 101: 83.05, 202: 86.44}, write_manifests=False)
+
+    with pytest.raises(FileNotFoundError, match=r"Drive"):
+        sv.aggregate(seed_dir)
+
+    # Keyword override succeeds.
+    overridden = sv.aggregate(seed_dir, require_manifests=False)
+    assert overridden["admitted_seeds"] == [42, 101, 202]
+    assert overridden["excluded_seeds"] == {}
+
+    # Module-constant override also succeeds.
+    monkeypatch.setattr(sv, "REQUIRE_MANIFESTS", False)
+    via_const = sv.aggregate(seed_dir)
+    assert via_const["admitted_seeds"] == [42, 101, 202]
+
+
+def test_seed_variance_r8_all_excluded_produces_no_statistics_and_clear_message(
+    tmp_path: Path,
+) -> None:
+    """When every scored seed fails R8, no statistics are computed and markdown prints no empty table."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    packed = {
+        "rows": {"train_used_by_trainer": 119},
+        "effective_config": {"total_optimizer_steps": 90, "packing": True, "config_drift": ["packed"]},
+    }
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36},
+        manifest_overrides={42: packed, 101: packed},
+    )
+    summary = sv.aggregate(seed_dir)
+
+    assert summary["admitted_seeds"] == []
+    assert summary["n_seeds_admitted"] == 0
+    assert sorted(summary["excluded_seeds"]) == [42, 101]
+    assert summary["reproduction_check"]["seed_42_present"] is False
+    assert summary["overall_primary_clearance"]["survives_seed_variance"] is None
+    assert "No admitted seeds" in summary["overall_primary_clearance"]["verdict"]
+
+    for entry in summary["metrics"].values():
+        assert entry["n_seeds"] == 0
+        assert entry["per_seed"] == {}
+        for stat_key in ("mean", "sd", "sd_95ci", "min", "max", "range_pp"):
+            assert stat_key not in entry
+
+    md = sv.render_markdown(summary)
+    assert "| Metric |" not in md, "all-excluded case must not print an empty metric table"
+    assert "No seeds admitted" in md
+    assert "Seed `42`" in md and "Seed `101`" in md
+
+
+def test_seed_variance_r8_admits_the_real_213_row_81_step_run(tmp_path: Path) -> None:
+    """R8: 213 rows / 81 steps is the frozen procedure, not drift, and is admitted.
+
+    10 of the 223 train rows exceed max_seq_length=3072, so truncation leaves them with all
+    labels -100 and recent Unsloth filters them out before training. They carry no gradient
+    either way, so 213 rows is the same procedure as 223; the step count is then arithmetic:
+    ceil(213 / 8) * 3 = 81. Rejecting this pair would exclude every real seed and leave the
+    arm with no statistics at all.
+    """
+    from app.research.llm_distillation import seed_variance as sv
+
+    real = {
+        "rows": {"train_used_by_trainer": 213},
+        "effective_config": {
+            "total_optimizer_steps": 81,
+            "packing": False,
+            "config_drift": [],
+        },
+    }
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36, 202: 86.44},
+        manifest_overrides={s: real for s in (42, 101, 202)},
+    )
+    summary = sv.aggregate(seed_dir)
+    assert summary["admitted_seeds"] == [42, 101, 202]
+    assert summary["excluded_seeds"] == {}
+    assert summary["procedure"]["mixed"] is False
+    assert summary["procedure"]["pairs"] == [
+        {"train_rows": 213, "total_optimizer_steps": 81}
+    ]
+    assert sv.ACCEPTED_ROWS_TO_STEPS == {223: 84, 213: 81}
+
+
+def test_seed_variance_r8_excludes_rows_and_steps_that_disagree(tmp_path: Path) -> None:
+    """R8: an accepted row count with the wrong step count is still excluded.
+
+    213 rows at the frozen 2 x 4 batch implies 81 steps. A manifest claiming 213 rows but 84
+    steps is internally inconsistent -- something changed the batching -- so accepting the
+    row count alone is not enough.
+    """
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    inconsistent = {
+        "rows": {"train_used_by_trainer": 213},
+        "effective_config": {
+            "total_optimizer_steps": 84,
+            "packing": False,
+            "config_drift": [],
+        },
+    }
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36, 202: 86.44, 303: 50.00},
+        manifest_overrides={303: inconsistent},
+    )
+    summary = sv.aggregate(seed_dir)
+    assert summary["admitted_seeds"] == [42, 101, 202]
+    reasons = " | ".join(summary["excluded_seeds"][303])
+    assert "84" in reasons and "81" in reasons
+    entry = summary["metrics"]["primary_agreement_pct"]
+    assert entry["n_seeds"] == 3
+    assert set(entry["per_seed"].keys()) == {42, 101, 202}
+    assert entry["mean"] == round(statistics.mean([84.75, 81.36, 86.44]), 4)
+
+
+def test_seed_variance_r8_flags_procedurally_mixed_seeds(tmp_path: Path) -> None:
+    """R8 across seeds: 213/81 and 223/84 are each valid but must not be silently averaged.
+
+    Both are the frozen procedure on identical gradient content, so neither seed is excluded,
+    but they differ by three optimizer updates. That is a training-length difference, so it
+    is surfaced the way R9 surfaces a hardware difference rather than folded into the sd.
+    """
+    from app.research.llm_distillation import seed_variance as sv
+
+    filtered = {
+        "rows": {"train_used_by_trainer": 213},
+        "effective_config": {
+            "total_optimizer_steps": 81,
+            "packing": False,
+            "config_drift": [],
+        },
+    }
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36, 202: 86.44},
+        manifest_overrides={42: filtered},  # 101 and 202 keep the 223/84 default
+    )
+    summary = sv.aggregate(seed_dir)
+    assert summary["admitted_seeds"] == [42, 101, 202]
+    assert summary["excluded_seeds"] == {}
+    proc = summary["procedure"]
+    assert proc["mixed"] is True
+    assert proc["pairs"] == [
+        {"train_rows": 213, "total_optimizer_steps": 81},
+        {"train_rows": 223, "total_optimizer_steps": 84},
+    ]
+    assert "procedurally mixed" in proc["warning"]
+    md = sv.render_markdown(summary)
+    assert "procedurally mixed" in md
+    assert "213 rows / 81 steps" in md and "223 rows / 84 steps" in md

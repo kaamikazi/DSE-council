@@ -116,6 +116,10 @@ reproduction of the frozen run, not an exact one.
 | **R5** | **Withdrawal rule for the marginal clearance.** Overall `Teacher Agreement (Primary)` clears its majority+CI threshold (`74.58% + 9.15 pp = 83.73%`) by only **1.02 pp**. If `(seed mean − 1 sd) < 83.73%`, the clearance claim is **withdrawn** and Section 2's "clears the threshold by 1.02 pp" must be restated as *not distinguishable from training noise*. This rule is fixed now, before the seeds are known. |
 | **R6** | **Fewer than 3 completed seeds → no sd is reported at all.** Per-seed values are listed and the suppression is stated. A 2-seed "sd" is not a spread estimate. |
 | **R7** | **Seed 42 is the reproduction check and is reported first.** A non-trivial delta against the frozen run on any conformity or agreement metric means the library set moved (§5.1), and must be resolved before the other seeds are interpreted. Latency is excluded from the drift check — it tracks host thermal and load state, not the seed. |
+| **R8** | **Configuration parity.** A seed is admitted only if its notebook `manifest.json` confirms the frozen procedure: empty `effective_config.config_drift`, `packing` `False` or `"unsupported"`, and a `(train rows, optimizer steps)` pair that is arithmetically consistent with the frozen 2 × 4 batch — **213/81 or 223/84**. (223 is the train split; 10 of those rows exceed `max_seq_length = 3072`, so truncation leaves all labels `-100` and recent Unsloth filters them out. They carry no gradient either way, so both pairs are the same procedure.) A failing seed is **excluded with its reasons**, never silently dropped and never averaged in. Admitted seeds must additionally all share **one** pair, or the spread is reported as **procedurally mixed**. Rationale: packing is a different training procedure, not a different seed. |
+| **R9** | **Hardware parity.** If the admitted seeds span more than one `(gpu, dtype)` pair (for example Tesla T4 / `fp16` mixed with L4 / `bf16`), the reported seed sd is **hardware-confounded** and must carry that label. Without it, a precision or GPU difference would be read as seed noise. |
+
+*Pre-registration note for R8–R9:* R8 and R9 were added on **2026-12-09** in direct response to the packing and warmup defects observed on one discarded T4 run (§5.1). They were written **after** that defect was found, but **before** any seed was admitted to an aggregate and while zero seeds had been scored through `eval_harness`.
 
 ### 5.3 Results
 
@@ -206,19 +210,21 @@ Seed variance is one of several open issues and the narrowest of them. It does *
 - `notebooks/DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb` — training arm; writes only
   to `seed_variance/seed_<n>/`, resumable, exports a per-seed Q4_K_M GGUF with the **deployed**
   `Modelfile` byte-for-byte.
-- `backend/app/research/llm_distillation/seed_variance.py` — aggregator implementing R1–R7;
-  read-only against frozen artifacts and hard-refuses to write any frozen filename.
-- `backend/tests/test_llm_distillation.py` — **R1–R7 are enforced by the test suite**, one test
-  per rule (10 tests, `-k seed_variance`), so the pre-registration is machine-checked rather
-  than a prose promise. Each was mutation-tested: breaking a rule in the aggregator makes its
-  test fail. The suite also pins the Gate Populated % derivation to the three published
-  figures (8.7 / 0.0 / 100.0) and guards the `--collect` quarantine path against modifying any
-  frozen artifact.
+- `backend/app/research/llm_distillation/seed_variance.py` — aggregator implementing R1–R9
+  (with `REQUIRE_MANIFESTS = True` enforcing notebook manifest provenance); read-only against
+  frozen artifacts and hard-refuses to write any frozen filename.
+- `backend/tests/test_llm_distillation.py` — **R1–R9 are enforced by the test suite**, one test
+  per rule plus provenance/edge-case guards (19 tests, `-k seed_variance`), so the
+  pre-registration is machine-checked rather than a prose promise. Each was mutation-tested:
+  breaking a rule in the aggregator makes its test fail. The suite also pins the Gate
+  Populated % derivation to the three published figures (8.7 / 0.0 / 100.0) and guards the
+  `--collect` quarantine path against modifying any frozen artifact.
 - `reports/llm_distillation/seed_variance/` *(generated)* — quarantined seed outputs:
-  per-seed `metrics_qwen3_4b_distilled_seed<n>.json` and `preds_…jsonl`, plus
-  `seed_variance_summary.json` (per-seed values, mean, sd, sd interval, reproduction deltas,
-  R5 verdict) and `seed_variance_table.md` (the §5.3 replacement table). Kept out of the
-  frozen report directory for the reason given in §5.3.
+  per-seed `metrics_qwen3_4b_distilled_seed<n>.json`, `preds_…jsonl`, and copied notebook
+  `seed_<n>/manifest.json` (or `manifest_seed<n>.json`), plus `seed_variance_summary.json`
+  (admitted/excluded seeds, hardware summary, per-seed values, mean, sd, sd interval,
+  reproduction deltas, R5 verdict) and `seed_variance_table.md` (the §5.3 replacement table).
+  Kept out of the frozen report directory for the reason given in §5.3.
 
 > **Proxy predictions are excluded from this document.** The seed notebook also writes
 > in-notebook `proxy_preds_seed_<n>.jsonl` from unconstrained HuggingFace `generate()`, tagged
