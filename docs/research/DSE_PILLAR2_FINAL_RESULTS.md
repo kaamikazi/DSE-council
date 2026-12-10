@@ -134,7 +134,14 @@ concrete, named defects, both now guarded in the notebook:
 **Hardware must be held constant across seeds.** A T4 has no bf16 and trains in fp16; an L4
 or A100 trains in bf16. Splitting seeds across both would fold a dtype difference into the
 standard deviation, where it would read as seed noise. Each manifest records GPU and dtype,
-and the notebook warns when a seed's hardware differs from seeds already completed. Observed
+and the notebook **refuses to start** a seed whose `(gpu, dtype)` differs from the seeds
+already completed in that output directory, naming the mismatch and the override. It stops
+rather than warning because R9 is all-or-nothing: `hw_confounded` is true when the admitted
+seeds span more than one pair, so it labels the sd of the whole aggregate, not just the odd
+seed out. One seed on a different GPU class would therefore cost an hour of training *and*
+the clean label on every seed already finished, and Colab allocates whatever GPU is free, so
+that is the likely case rather than the unlikely one. `ALLOW_HARDWARE_MIXING = True` overrides
+the stop to measure across hardware deliberately and accept the confounded label. Observed
 cost on a T4: ~29 min training plus ~22 min merge and GGUF conversion, so 50–60 min per seed
 and roughly 5 hours for five.
 

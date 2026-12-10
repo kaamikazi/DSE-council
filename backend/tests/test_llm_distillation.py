@@ -2142,6 +2142,108 @@ def test_eval_harness_render_only_report_dir_isolated_from_real_dir(
         assert hashlib.sha256((DEFAULT_REPORT_DIR / name).read_bytes()).hexdigest() == expected_sha
 
 
+def test_notebook_refuses_to_train_a_seed_on_mismatched_hardware() -> None:
+    """The notebook must STOP before training a seed whose GPU class differs from the seeds
+    already finished, not warn and spend the hour anyway.
+
+    R9 is an all-or-nothing label: `hw_confounded = len(sorted_pairs) > 1` marks the sd of the
+    whole aggregate, not merely the odd seed out. So one seed landing on a different GPU class
+    costs an hour of training AND the clean label on every seed already completed. Colab
+    allocates whatever GPU is free, which makes that the likely case rather than the unlikely
+    one, so the decision has to be taken before the hour is spent. Checked statically by AST;
+    nothing here imports torch or unsloth.
+    """
+    import ast
+
+    from app.research.llm_distillation.corpus_builder import REPO_ROOT as REAL_REPO_ROOT
+
+    nb_path = (
+        REAL_REPO_ROOT / "notebooks" / "DSE_Watchtower_Qwen3_4B_SeedVariance_ColabPro.ipynb"
+    )
+    assert nb_path.is_file(), f"Missing notebook at {nb_path}"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+
+    trees: list[ast.Module] = []
+    for cell in nb.get("cells", []):
+        if cell.get("cell_type") != "code":
+            continue
+        try:
+            trees.append(ast.parse("".join(cell.get("source", []))))
+        except SyntaxError:
+            continue
+
+    # 1. The opt-out flag exists and defaults to False, so the guard is on unless asked otherwise.
+    flag_values = [
+        ast.literal_eval(node.value)
+        for tree in trees
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "ALLOW_HARDWARE_MIXING"
+    ]
+    assert flag_values == [False], (
+        f"expected exactly one ALLOW_HARDWARE_MIXING = False in the notebook, got {flag_values}"
+    )
+
+    # 2. train_one_seed raises on a hardware mismatch, and only when mixing is not allowed.
+    train_fn = next(
+        (
+            node
+            for tree in trees
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "train_one_seed"
+        ),
+        None,
+    )
+    assert train_fn is not None, "Could not locate train_one_seed() in the notebook"
+
+    mismatch_branches = [
+        node
+        for node in ast.walk(train_fn)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "hw_mismatch"
+    ]
+    assert len(mismatch_branches) == 1, (
+        f"expected one `if hw_mismatch:` branch, found {len(mismatch_branches)}"
+    )
+    branch = mismatch_branches[0]
+
+    raises = [n for n in ast.walk(branch) if isinstance(n, ast.Raise)]
+    assert raises, (
+        "`if hw_mismatch:` does not raise. A warning lets the seed train for an hour and then "
+        "lose the clean R9 label for the whole aggregate."
+    )
+    raised_types = {
+        n.exc.func.id
+        for n in raises
+        if isinstance(n.exc, ast.Call) and isinstance(n.exc.func, ast.Name)
+    }
+    assert "RuntimeError" in raised_types, f"expected a RuntimeError, got {raised_types}"
+
+    # The raise must sit under `if not ALLOW_HARDWARE_MIXING:` so the flag genuinely opts out.
+    guarded = [
+        node
+        for node in ast.walk(branch)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.UnaryOp)
+        and isinstance(node.test.op, ast.Not)
+        and isinstance(node.test.operand, ast.Name)
+        and node.test.operand.id == "ALLOW_HARDWARE_MIXING"
+        and any(isinstance(n, ast.Raise) for n in ast.walk(node))
+    ]
+    assert guarded, (
+        "the raise is not guarded by `if not ALLOW_HARDWARE_MIXING:`, so the documented opt-out "
+        "either does not work or is not what stops the run"
+    )
+
+    # 3. The operator is told which rule bites and how to proceed.
+    branch_src = ast.dump(branch)
+    assert "R9" in branch_src, "the message does not name R9"
+    assert "ALLOW_HARDWARE_MIXING" in branch_src, "the message does not name the opt-out flag"
+
+
 def test_notebook_aggregator_manifest_contract_and_step_arithmetic() -> None:
     """Task 1: statically parse the Colab seed-variance notebook (.ipynb) via AST (no exec of
     unsloth/torch cells) and verify:
