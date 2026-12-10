@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import time
 from collections import Counter
@@ -31,6 +32,26 @@ from .verifier import (
 )
 
 OLLAMA_CHAT_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_SHOW_URL = "http://127.0.0.1:11434/api/show"
+OLLAMA_TAGS_URL = "http://127.0.0.1:11434/api/tags"
+
+# Ollama generation options sent with every scored request. They live here rather than inline
+# in `_query_ollama` so that they are recorded verbatim in each metrics file's `scoring_config`
+# and so that any change to them shows up in a diff. These are the values the frozen benchmark
+# was scored under; changing one makes every later run incomparable to it (seed_variance R10).
+OLLAMA_GENERATION_OPTIONS: dict[str, Any] = {
+    "temperature": 0.0,
+    "num_predict": 512,
+    "num_ctx": 4096,
+    "repeat_penalty": 1.05,
+}
+
+# Ollama stores every layer as a content-addressed blob named after the SHA-256 of its bytes,
+# and `/api/show` reports the weights layer as `FROM <models>/blobs/sha256-<hex>` in `modelfile`
+# (the separator is `-` on disk and `:` in some releases). For a model created from a GGUF,
+# that hex is the SHA-256 of the GGUF file itself.
+_MODELFILE_BLOB_RE = re.compile(r"sha256[-:]([0-9a-f]{64})(?![0-9a-f])")
+_HEX64_RE = re.compile(r"^(?:sha256[-:])?([0-9a-f]{64})$")
 
 
 def wilson_ci_95(successes: float, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
@@ -154,7 +175,7 @@ def _query_ollama(
         "model": model,
         "stream": False,
         "format": json_schema if json_schema is not None else "json",
-        "options": {"temperature": 0.0, "num_predict": 512, "num_ctx": 4096, "repeat_penalty": 1.05},
+        "options": dict(OLLAMA_GENERATION_OPTIONS),
         "messages": messages,
     }
     if disable_thinking:
@@ -175,6 +196,131 @@ def _query_ollama(
             last_exc = exc
         time.sleep(3.0 * (attempt + 1))
     raise RuntimeError(f"Ollama failed after 3 attempts: {last_exc}")
+
+
+def build_scoring_config(
+    *,
+    disable_thinking: bool,
+    schema_constrained: bool,
+    few_shot: bool,
+    max_items: int | None,
+) -> dict[str, Any]:
+    """The configuration a run was scored under, as written to `metrics_<label>.json`.
+
+    Everything here changes what the model is asked or how it decodes, so two runs are only
+    comparable if this block is equal. `max_items` is the value this run was given (None = the
+    whole test split). The served model's identity is deliberately NOT part of this block: it
+    differs per seed by design, and seed_variance R10 compares this block for equality.
+    """
+    return {
+        "disable_thinking": bool(disable_thinking),
+        "schema_constrained": bool(schema_constrained),
+        "few_shot": bool(few_shot),
+        "max_items": max_items,
+        "generation_options": dict(OLLAMA_GENERATION_OPTIONS),
+    }
+
+
+# Per-record keys that pin how a cached prediction was generated. Records written before
+# disable_thinking and generation_options were recorded carry only the first two.
+_RECORD_CONFIG_KEYS = ("disable_thinking", "schema_constrained", "few_shot", "generation_options")
+
+
+def _cached_record_conflicts(rec: dict[str, Any], scoring_config: dict[str, Any]) -> list[str]:
+    """How a cached prediction's recorded generation config contradicts this run (empty = none).
+
+    Only keys the record actually carries are compared; a key it lacks cannot be checked.
+    """
+    return [
+        f"{key}: cached {rec[key]!r}, this run {scoring_config[key]!r}"
+        for key in _RECORD_CONFIG_KEYS
+        if key in rec
+        and json.dumps(rec[key], sort_keys=True) != json.dumps(scoring_config[key], sort_keys=True)
+    ]
+
+
+def fetch_served_model_identity(client: httpx.Client, model_name: str) -> dict[str, Any]:
+    """Ask Ollama which exact artifact `model_name` resolves to. Never raises.
+
+    `/api/show` has no `digest` field; its stable identifier is the weights blob named in
+    `modelfile` (`gguf_blob_sha256`, the SHA-256 of the GGUF file). `/api/tags` reports the
+    manifest digest (`ollama_manifest_digest`), which also covers the template and parameter
+    layers. Any identifier that cannot be read unambiguously is recorded as None with the
+    reason in `lookup_errors`; nothing is guessed, and a failure never stops a scoring run.
+    """
+    identity: dict[str, Any] = {
+        "model_name": model_name,
+        "gguf_blob_sha256": None,
+        "ollama_manifest_digest": None,
+        "details": None,
+        "source": "ollama /api/show modelfile FROM blob; /api/tags digest",
+        "lookup_errors": [],
+    }
+    errors: list[str] = identity["lookup_errors"]
+
+    try:
+        resp = client.post(OLLAMA_SHOW_URL, json={"model": model_name}, timeout=10.0)
+    except Exception as exc:
+        # Ollama is unreachable; /api/tags would fail the same way, so do not wait on it too.
+        errors.append(f"/api/show: {type(exc).__name__}: {str(exc)[:200]}")
+        return identity
+    try:
+        if resp.status_code != 200:
+            errors.append(f"/api/show: HTTP {resp.status_code}")
+        else:
+            data = resp.json()
+            modelfile = data.get("modelfile") if isinstance(data, dict) else None
+            blobs: list[str] = []
+            if isinstance(modelfile, str):
+                for line in modelfile.splitlines():
+                    if line.strip().upper().startswith("FROM "):
+                        blobs.extend(_MODELFILE_BLOB_RE.findall(line))
+            if len(set(blobs)) == 1:
+                identity["gguf_blob_sha256"] = blobs[0]
+            elif blobs:
+                errors.append(f"/api/show: {len(set(blobs))} distinct FROM blobs; not choosing one")
+            else:
+                errors.append("/api/show: no FROM sha256 blob in modelfile")
+            details = data.get("details") if isinstance(data, dict) else None
+            if isinstance(details, dict):
+                identity["details"] = {
+                    k: details[k]
+                    for k in ("format", "family", "parameter_size", "quantization_level")
+                    if k in details
+                }
+    except Exception as exc:
+        errors.append(f"/api/show: unreadable response: {type(exc).__name__}: {str(exc)[:200]}")
+
+    try:
+        resp = client.get(OLLAMA_TAGS_URL, timeout=10.0)
+        if resp.status_code != 200:
+            errors.append(f"/api/tags: HTTP {resp.status_code}")
+        else:
+            data = resp.json()
+            wanted = {model_name} if ":" in model_name else {model_name, f"{model_name}:latest"}
+            entries = data.get("models") if isinstance(data, dict) else None
+            matches = [
+                m
+                for m in (entries if isinstance(entries, list) else [])
+                if isinstance(m, dict) and (m.get("name") in wanted or m.get("model") in wanted)
+            ]
+            digests = {
+                hit.group(1)
+                for m in matches
+                if isinstance(m.get("digest"), str)
+                for hit in [_HEX64_RE.match(m["digest"].strip().lower())]
+                if hit
+            }
+            if len(digests) == 1:
+                identity["ollama_manifest_digest"] = digests.pop()
+            else:
+                errors.append(
+                    f"/api/tags: {len(digests)} usable digest(s) for {model_name!r}; recording none"
+                )
+    except Exception as exc:
+        errors.append(f"/api/tags: {type(exc).__name__}: {str(exc)[:200]}")
+
+    return identity
 
 
 def _score_against_teacher_ref(
@@ -249,8 +395,35 @@ def evaluate_ollama_model(
                 rec = json.loads(line)
                 existing[rec["example_id"]] = rec
 
+    scoring_config = build_scoring_config(
+        disable_thinking=disable_thinking,
+        schema_constrained=schema_constrained,
+        few_shot=few_shot,
+        max_items=max_items,
+    )
+
+    # A resumed run reuses cached predictions, so the scoring_config this run records is only
+    # true if those predictions were generated the same way. Refuse before scoring anything.
+    wanted_ids = {row["example_id"] for row in test_rows}
+    conflicts = {
+        ex_id: found
+        for ex_id, rec in existing.items()
+        if ex_id in wanted_ids
+        for found in [_cached_record_conflicts(rec, scoring_config)]
+        if found
+    }
+    if conflicts:
+        first_id = sorted(conflicts)[0]
+        raise ValueError(
+            f"Refusing to resume {preds_path}: {len(conflicts)} cached prediction(s) were "
+            f"generated under a different configuration (e.g. {first_id}: "
+            f"{'; '.join(conflicts[first_id])}). Their scores would be recorded under this "
+            "run's scoring_config. Delete the file or score under a new --label."
+        )
+
     results: list[dict[str, Any]] = []
     with httpx.Client() as client, preds_path.open("a", encoding="utf-8") as out_handle:
+        served_model = fetch_served_model_identity(client, model_name)
         for idx, row in enumerate(test_rows, start=1):
             ex_id = row["example_id"]
             task_type: TaskType = row["task_type"]
@@ -303,6 +476,8 @@ def evaluate_ollama_model(
                     "run_label": run_label,
                     "schema_constrained": schema_constrained,
                     "few_shot": few_shot,
+                    "disable_thinking": bool(disable_thinking),
+                    "generation_options": dict(OLLAMA_GENERATION_OPTIONS),
                     "latency_ms": round(latency_ms, 2),
                     "raw_output": raw_out,
                     "verifier_passed": ver.passed,
@@ -321,6 +496,15 @@ def evaluate_ollama_model(
             results.append(rec)
 
     summary = summarize_eval_records(results, run_label=run_label, model_name=model_name)
+    # Provenance is attached here, after the summary is built, rather than threaded into
+    # summarize_eval_records: that function is a pure reduction of the per-item records, and the
+    # records do not carry the whole configuration (disable_thinking, max_items and the
+    # generation options are properties of this invocation, not of any one record). Keeping its
+    # signature and output unchanged also means re-summarising any existing preds file still
+    # yields exactly the keys the frozen metrics carry. Both keys are appended after every
+    # existing key; no existing key or value changes.
+    summary["scoring_config"] = scoring_config
+    summary["served_model"] = served_model
     (target_report_dir / f"metrics_{run_label}.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -1156,7 +1340,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--no-think-flag",
         action="store_true",
-        help="Omit Ollama think=false API field (for custom Modelfile templates)",
+        help=(
+            "Omit Ollama think=false API field (for custom Modelfile templates). Not the "
+            "configuration the frozen benchmark was scored under: seed runs scored with it "
+            "are excluded by seed_variance R10."
+        ),
     )
     parser.add_argument(
         "--schema-constrained",

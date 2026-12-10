@@ -840,6 +840,22 @@ def _clean_seed_manifest(seed: int, overrides: dict[str, Any] | None = None) -> 
     return manifest
 
 
+def _default_scoring_config() -> dict[str, Any]:
+    """The scoring_config a default `eval_harness` run records (R10). Seed fixtures cloned from
+    the frozen metrics need it because the frozen file predates scoring_config."""
+    import inspect
+
+    from app.research.llm_distillation import eval_harness as eh
+
+    params = inspect.signature(eh.evaluate_ollama_model).parameters
+    return eh.build_scoring_config(
+        disable_thinking=params["disable_thinking"].default,
+        schema_constrained=params["schema_constrained"].default,
+        few_shot=params["few_shot"].default,
+        max_items=params["max_items"].default,
+    )
+
+
 def _seed_metrics_dir(
     tmp_path: Path,
     primary_by_seed: dict[int, float],
@@ -866,6 +882,7 @@ def _seed_metrics_dir(
         data["run_label"] = f"qwen3_4b_distilled_seed{seed}"
         data["primary_agreement_pct"] = primary
         data["gate_populated_pct"] = 100.0
+        data["scoring_config"] = _default_scoring_config()
         for key, per_seed in overrides.items():
             if seed in per_seed:
                 data[key] = per_seed[seed]
@@ -1497,6 +1514,7 @@ def _make_cli_fixture(
         data["run_label"] = f"qwen3_4b_distilled_seed{seed}"
         data["primary_agreement_pct"] = primary
         data["gate_populated_pct"] = 100.0
+        data["scoring_config"] = _default_scoring_config()
         (frozen_dir / f"metrics_qwen3_4b_distilled_seed{seed}.json").write_text(
             json.dumps(data, indent=2), encoding="utf-8"
         )
@@ -1861,6 +1879,20 @@ def _make_fake_ollama_query() -> Any:
     return _fake_query
 
 
+def _offline_served_model_identity(client: Any, model_name: str) -> dict[str, Any]:
+    """Network-free stand-in for eval_harness.fetch_served_model_identity: the identity a run
+    records when Ollama reports nothing. The real lookup's failure path is covered, without a
+    daemon, by test_fetch_served_model_identity_reads_blob_and_digest_and_never_raises."""
+    return {
+        "model_name": model_name,
+        "gguf_blob_sha256": None,
+        "ollama_manifest_digest": None,
+        "details": None,
+        "source": "test double (offline)",
+        "lookup_errors": ["offline test double"],
+    }
+
+
 def test_eval_harness_report_dir_isolates_frozen_baselines_during_scoring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1888,6 +1920,7 @@ def test_eval_harness_report_dir_isolates_frozen_baselines_during_scoring(
     quarantine_dir = tmp_path / "quarantine_seed_variance"
 
     monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _offline_served_model_identity)
     monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
 
     eh.main(
@@ -1943,6 +1976,7 @@ def test_eval_harness_report_dir_runs_additive_diagnostics_for_seed_metrics(
     quarantine_dir = tmp_path / "seed_quarantine"
 
     monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _offline_served_model_identity)
     monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
 
     eh.main(
@@ -1994,6 +2028,7 @@ def test_eval_harness_report_dir_none_preserves_default_location(
         tmp_path, copy_frozen_reports=False
     )
     monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _offline_served_model_identity)
     monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
 
     # Direct API call with report_dir=None.
@@ -2071,6 +2106,7 @@ def test_eval_harness_render_only_report_dir_isolated_from_real_dir(
     # Monkeypatch ONLY REPO_ROOT for sandbox isolation; render_comparison_markdown and
     # append_additive_diagnostics_to_metrics run completely unmodified.
     monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _offline_served_model_identity)
 
     eh.main(["--render-only", "--report-dir", str(tmp_render_dir)])
 
@@ -2260,6 +2296,9 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
       4. Exercise the three real failure variants on the exact same scored seed outputs:
          procedurally mixed (213/81 + 223/84), hardware-confounded (L4/bf16 + T4/fp16),
          and fail-closed missing manifest.
+      5. R10: seeds are scored as §5.3 now documents (no `--no-think-flag`), so all five are
+         admitted; a seed re-scored with `--no-think-flag`, and one whose metrics file records
+         no scoring_config, are excluded with reasons.
     """
     import hashlib
     import shutil
@@ -2282,6 +2321,11 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
     fake_repo, frozen_copy, frozen_digests = _setup_fake_repo_with_frozen_copy(tmp_path)
     quarantine_dir = fake_repo / "reports" / "llm_distillation" / "seed_variance"
     monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(
+        eh,
+        "fetch_served_model_identity",
+        lambda client, model_name: {"model_name": model_name, "gguf_blob_sha256": None},
+    )
 
     # Reuse _make_fake_ollama_query() and apply a deterministic per-seed synthetic perturbation:
     # for seed index k (0..4), flip the first k Task A `is_dse_listed_event=True` responses to
@@ -2328,7 +2372,6 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
                 f"fake-seed-{seed}",
                 "--label",
                 f"qwen3_4b_distilled_seed{seed}",
-                "--no-think-flag",
                 "--report-dir",
                 str(quarantine_dir),
             ]
@@ -2452,6 +2495,13 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
     assert summary["admitted_seeds"] == seeds
     assert summary["procedure"]["mixed"] is False
     assert summary["hardware"]["confounded"] is False
+    assert summary["excluded_seeds"] == {}
+    assert summary["scoring"]["mixed"] is False
+    for s in seeds:
+        scored = json.loads(
+            (quarantine_dir / f"metrics_qwen3_4b_distilled_seed{s}.json").read_text(encoding="utf-8")
+        )
+        assert scored["scoring_config"] == sv.PREREGISTERED_SCORING_CONFIG
 
     prim = summary["metrics"]["primary_agreement_pct"]
     assert prim["n_seeds"] == 5
@@ -2602,6 +2652,62 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
     assert sv.DRIVE_SEED_VARIANCE_PATH in err_out
     assert "404" in err_out
 
+    # Variant D — R10 scoring parity on real eval_harness output: seed 404 is re-scored with
+    # `--no-think-flag` (the configuration §5.3 forbids) and seed 303's metrics file is stripped
+    # of scoring_config (as a pre-R10 harness would have written it). Both are excluded with
+    # reasons; the three seeds scored the documented way are still admitted.
+    r10_seed_dir = tmp_path / "variant_r10_seeds"
+    r10_seed_dir.mkdir(parents=True, exist_ok=True)
+    for s in seeds:
+        if s == 404:
+            continue
+        for name in (
+            f"metrics_qwen3_4b_distilled_seed{s}.json",
+            f"preds_qwen3_4b_distilled_seed{s}.jsonl",
+        ):
+            shutil.copy2(quarantine_dir / name, r10_seed_dir / name)
+    monkeypatch.setattr(eh, "_query_ollama", base_query)
+    eh.main(
+        [
+            "--model",
+            "fake-seed-404",
+            "--label",
+            "qwen3_4b_distilled_seed404",
+            "--no-think-flag",
+            "--report-dir",
+            str(r10_seed_dir),
+        ]
+    )
+    stripped_path = r10_seed_dir / "metrics_qwen3_4b_distilled_seed303.json"
+    stripped = json.loads(stripped_path.read_text(encoding="utf-8"))
+    del stripped["scoring_config"]
+    stripped_path.write_text(json.dumps(stripped, indent=2), encoding="utf-8")
+    rc_r10 = sv.main(
+        [
+            "--report-dir",
+            str(frozen_copy),
+            "--seed-dir",
+            str(r10_seed_dir),
+            "--collect",
+            "--manifests-from",
+            str(drive_happy),
+        ]
+    )
+    assert rc_r10 == 0
+    r10_summary = json.loads(
+        (r10_seed_dir / "seed_variance_summary.json").read_text(encoding="utf-8")
+    )
+    r10_md = (r10_seed_dir / "seed_variance_table.md").read_text(encoding="utf-8")
+    assert r10_summary["admitted_seeds"] == [42, 101, 202]
+    # JSON object keys: the summary file stores seed numbers as strings.
+    assert sorted(r10_summary["excluded_seeds"]) == ["303", "404"]
+    excluded_404 = " ".join(r10_summary["excluded_seeds"]["404"])
+    excluded_303 = " ".join(r10_summary["excluded_seeds"]["303"])
+    assert "disable_thinking" in excluded_404 and "--no-think-flag" in excluded_404
+    assert "records no scoring_config" in excluded_303
+    assert "--label qwen3_4b_distilled_seed303" in excluded_303
+    assert "R10" in r10_md and "--no-think-flag" in r10_md
+
 
 def test_seed_variance_table_is_printable_on_a_windows_console(tmp_path: Path) -> None:
     """The rendered table reaches the operator through `print(table)` in `main()`, and a stock
@@ -2635,3 +2741,450 @@ def _encodable_cp1252(ch: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+# ---------------------------------------------------------------------------
+# Scoring provenance (scoring_config / served_model) and seed_variance R10
+# ---------------------------------------------------------------------------
+
+_FAKE_BLOB = "ab" * 32
+_FAKE_MANIFEST_DIGEST = "cd" * 32
+
+
+def _fake_served_model_identity(client: Any, model_name: str) -> dict[str, Any]:
+    return {
+        "model_name": model_name,
+        "gguf_blob_sha256": _FAKE_BLOB,
+        "ollama_manifest_digest": _FAKE_MANIFEST_DIGEST,
+        "details": {"format": "gguf", "quantization_level": "Q4_K_M"},
+        "source": "test double",
+        "lookup_errors": [],
+    }
+
+
+def test_eval_harness_records_scoring_config_with_preregistered_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real `evaluate_ollama_model` run (only `_query_ollama`, `REPO_ROOT` and the Ollama
+    identity lookup replaced) writes a `scoring_config` equal to the R10 pre-registered value,
+    records the served artifact, and leaves every pre-existing metrics key and value exactly
+    what `summarize_eval_records` produces from the same preds."""
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+
+    fake_repo, _, _ = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = tmp_path / "seed_quarantine"
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _fake_served_model_identity)
+
+    label = "qwen3_4b_distilled_seed101"
+    eh.main(["--model", "fake-seed-101", "--label", label, "--report-dir", str(quarantine_dir)])
+    data = json.loads((quarantine_dir / f"metrics_{label}.json").read_text(encoding="utf-8"))
+
+    assert data["scoring_config"] == {
+        "disable_thinking": True,
+        "schema_constrained": False,
+        "few_shot": False,
+        "max_items": None,
+        "generation_options": {
+            "temperature": 0.0,
+            "num_predict": 512,
+            "num_ctx": 4096,
+            "repeat_penalty": 1.05,
+        },
+    }
+    assert sv._canonical(data["scoring_config"]) == sv._canonical(sv.PREREGISTERED_SCORING_CONFIG)
+    assert data["scoring_config"]["generation_options"] == eh.OLLAMA_GENERATION_OPTIONS
+    assert sv._check_r10_scoring_parity(data) == []
+    assert data["served_model"]["gguf_blob_sha256"] == _FAKE_BLOB
+    assert data["served_model"]["ollama_manifest_digest"] == _FAKE_MANIFEST_DIGEST
+
+    # Additive only: every key summarize_eval_records emits is present with the identical value.
+    records = [
+        json.loads(line)
+        for line in (quarantine_dir / f"preds_{label}.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    expected = eh.summarize_eval_records(records, run_label=label, model_name="fake-seed-101")
+    assert "scoring_config" not in expected and "served_model" not in expected
+    for key, value in expected.items():
+        assert data[key] == value, key
+
+    # Non-default flags are recorded as given, so a deviating run cannot pass for a default one.
+    other_dir = tmp_path / "other_quarantine"
+    eh.main(
+        [
+            "--model", "fake-seed-101", "--label", "qwen3_4b_distilled_seed909",
+            "--report-dir", str(other_dir), "--no-think-flag", "--max-items", "3",
+        ]
+    )
+    other = json.loads(
+        (other_dir / "metrics_qwen3_4b_distilled_seed909.json").read_text(encoding="utf-8")
+    )
+    assert other["scoring_config"]["disable_thinking"] is False
+    assert other["scoring_config"]["max_items"] == 3
+    assert other["n"] == 3
+
+
+def test_eval_harness_scoring_config_survives_the_additive_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`append_additive_diagnostics_to_metrics` loads each metrics file, sets its additive keys
+    and writes it back. Force a real rewrite (by removing one additive key first) through both
+    the direct call and `--render-only`, and prove scoring_config and served_model survive."""
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation.corpus_builder import DEFAULT_OUTPUT_DIR
+
+    fake_repo, _, _ = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = tmp_path / "seed_quarantine"
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _fake_served_model_identity)
+
+    label = "qwen3_4b_distilled_seed202"
+    eh.main(["--model", "fake-seed-202", "--label", label, "--report-dir", str(quarantine_dir)])
+    path = quarantine_dir / f"metrics_{label}.json"
+    before = json.loads(path.read_text(encoding="utf-8"))
+    assert "scoring_config" in before and "served_model" in before
+
+    for rerun in (
+        lambda: eh.append_additive_diagnostics_to_metrics(quarantine_dir, corpus_dir=DEFAULT_OUTPUT_DIR),
+        lambda: eh.main(["--render-only", "--report-dir", str(quarantine_dir)]),
+    ):
+        stale = json.loads(path.read_text(encoding="utf-8"))
+        del stale["task_b_attention_label_matches_rule_semantics"]
+        path.write_text(json.dumps(stale, indent=2, ensure_ascii=False), encoding="utf-8")
+        rerun()
+        after = json.loads(path.read_text(encoding="utf-8"))
+        # The pass really rewrote the file ...
+        assert after["task_b_attention_label_matches_rule_semantics"]
+        # ... and the provenance came through the round trip unchanged.
+        assert after["scoring_config"] == before["scoring_config"]
+        assert after["served_model"] == before["served_model"]
+
+
+def test_fetch_served_model_identity_reads_blob_and_digest_and_never_raises() -> None:
+    """The identity lookup records only identifiers Ollama actually returned, records None
+    otherwise, and never raises (a scoring run must not fail over provenance metadata)."""
+    import httpx
+
+    from app.research.llm_distillation import eval_harness as eh
+
+    blob = "0123456789abcdef" * 4
+    digest = "fedcba9876543210" * 4
+
+    def _client(show: Any, tags: Any) -> httpx.Client:
+        def handler(request: httpx.Request) -> httpx.Response:
+            route = show if request.url.path == "/api/show" else tags
+            if isinstance(route, Exception):
+                raise route
+            return route
+
+        return httpx.Client(transport=httpx.MockTransport(handler))
+
+    good_show = httpx.Response(
+        200,
+        json={
+            "modelfile": (
+                '# Modelfile generated by "ollama show"\n'
+                f"FROM C:\\Users\\op\\.ollama\\models\\blobs\\sha256-{blob}\n"
+                'TEMPLATE """{{ .Prompt }}"""\n'
+            ),
+            "details": {"format": "gguf", "family": "qwen3", "quantization_level": "Q4_K_M"},
+        },
+    )
+    good_tags = httpx.Response(
+        200, json={"models": [{"name": "dse-seed101:latest", "digest": digest}]}
+    )
+
+    ok = eh.fetch_served_model_identity(_client(good_show, good_tags), "dse-seed101")
+    assert ok["gguf_blob_sha256"] == blob
+    assert ok["ollama_manifest_digest"] == digest
+    assert ok["details"]["quantization_level"] == "Q4_K_M"
+    assert ok["lookup_errors"] == []
+
+    # Ollama not running: both identifiers None, no exception, and /api/tags is not awaited.
+    tags_called: list[bool] = []
+
+    def _down(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/show":
+            raise httpx.ConnectError("refused")
+        tags_called.append(True)
+        return good_tags
+
+    down = httpx.Client(transport=httpx.MockTransport(_down))
+    dead = eh.fetch_served_model_identity(down, "dse-seed101")
+    assert dead["gguf_blob_sha256"] is None and dead["ollama_manifest_digest"] is None
+    assert dead["lookup_errors"] and not tags_called
+
+    # Unknown model, unusable bodies, and ambiguous answers are all recorded as None.
+    for show, tags in (
+        (httpx.Response(404, json={"error": "model not found"}), httpx.Response(200, json={"models": []})),
+        (httpx.Response(200, text="not json"), httpx.Response(200, json={"models": [{"name": "dse-seed101:latest", "digest": "nothex"}]})),
+        (
+            httpx.Response(200, json={"modelfile": f"FROM /b/sha256-{blob}\nFROM /b/sha256-{digest}\n"}),
+            httpx.Response(200, json={"models": [{"name": "other:latest", "digest": digest}]}),
+        ),
+        (httpx.Response(200, json={"modelfile": "FROM ./local.gguf\n"}), httpx.Response(500)),
+    ):
+        got = eh.fetch_served_model_identity(_client(show, tags), "dse-seed101")
+        assert got["gguf_blob_sha256"] is None, got
+        assert got["ollama_manifest_digest"] is None, got
+        assert got["lookup_errors"], got
+
+
+def test_seed_variance_r10_admits_matching_config_and_excludes_no_think_flag(
+    tmp_path: Path,
+) -> None:
+    """R10: a seed whose recorded scoring_config matches the pre-registered one is admitted;
+    one scored with `--no-think-flag` (disable_thinking False) is excluded with a reason, and
+    so is one whose value only matches under loose equality (1 for True)."""
+    import statistics
+
+    from app.research.llm_distillation import seed_variance as sv
+
+    no_think = {**_default_scoring_config(), "disable_thinking": False}
+    truthy_int = {**_default_scoring_config(), "disable_thinking": 1}
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66},
+        scoring_config={101: no_think, 303: truthy_int},
+    )
+    summary = sv.aggregate(seed_dir)
+
+    assert summary["admitted_seeds"] == [42, 202]
+    assert sorted(summary["excluded_seeds"]) == [101, 303]
+    reasons_101 = " ".join(summary["excluded_seeds"][101])
+    assert "R10" in reasons_101
+    assert "scoring_config.disable_thinking=False" in reasons_101
+    assert "--no-think-flag" in reasons_101
+    assert "scoring_config.disable_thinking=1" in " ".join(summary["excluded_seeds"][303])
+    entry = summary["metrics"]["primary_agreement_pct"]
+    assert set(entry["per_seed"]) == {42, 202}
+    assert entry["mean"] == round(statistics.mean([84.75, 86.44]), 4)
+    assert summary["scoring"]["mixed"] is False
+    last_rule = int(summary["rules"].split(",")[0].split("-R")[1])
+    assert last_rule >= 10, summary["rules"]
+
+    md = sv.render_markdown(summary)
+    assert "R10" in md and "Seed `101`" in md and "--no-think-flag" in md
+
+
+def test_seed_variance_r10_fails_closed_without_scoring_config_and_names_the_invocation(
+    tmp_path: Path,
+) -> None:
+    """R10 fails closed: a seed metrics file with no scoring_config is excluded, not admitted
+    with a warning, and the reason names the eval_harness invocation that fixes it. This holds
+    on the require_manifests=False path too, where R8 has no manifest to read."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    seed_dir = _seed_metrics_dir(tmp_path, {42: 84.75, 101: 81.36, 202: 86.44})
+    path = seed_dir / "metrics_qwen3_4b_distilled_seed202.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["scoring_config"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    for summary in (sv.aggregate(seed_dir), sv.aggregate(seed_dir, require_manifests=False)):
+        assert summary["admitted_seeds"] == [42, 101]
+        reason = " ".join(summary["excluded_seeds"][202])
+        assert "records no scoring_config" in reason
+        assert "python -m app.research.llm_distillation.eval_harness" in reason
+        assert "--label qwen3_4b_distilled_seed202" in reason
+        assert "--report-dir ..\\reports\\llm_distillation\\seed_variance" in reason
+        assert "no --no-think-flag" in reason
+
+    # Every seed lacking it: nothing is admitted, so no statistic is produced at all.
+    for seed in (42, 101):
+        p = seed_dir / f"metrics_qwen3_4b_distilled_seed{seed}.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        del d["scoring_config"]
+        p.write_text(json.dumps(d), encoding="utf-8")
+    none_admitted = sv.aggregate(seed_dir)
+    assert none_admitted["n_seeds_admitted"] == 0
+    assert "mean" not in none_admitted["metrics"]["primary_agreement_pct"]
+    assert "R10" in none_admitted["overall_primary_clearance"]["verdict"]
+
+
+def test_seed_variance_r10_flags_admitted_seeds_spanning_two_scoring_configs(
+    tmp_path: Path,
+) -> None:
+    """R10 across seeds, following R8's procedurally-mixed precedent ({..., "mixed", "warning"}
+    in the summary, a blockquote in the table). Under the exact-equality per-seed check two
+    admitted seeds cannot differ, so this is exercised on the helper directly; through
+    aggregate() it reports unmixed."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    seed_dir = _seed_metrics_dir(tmp_path, {42: 84.75, 101: 81.36, 202: 86.44})
+    summary = sv.aggregate(seed_dir)
+    assert summary["scoring"]["mixed"] is False
+    assert summary["scoring"]["configs"] == [
+        {"scoring_config": sv.PREREGISTERED_SCORING_CONFIG, "seeds": [42, 101, 202]}
+    ]
+
+    per_seed = sv.load_seed_metrics(seed_dir)
+    per_seed[202]["scoring_config"] = {**per_seed[202]["scoring_config"], "few_shot": True}
+    mixed = sv._check_r10_scoring_uniformity(per_seed, [42, 101, 202])
+    assert mixed["mixed"] is True
+    assert [c["seeds"] for c in mixed["configs"]] == [[42, 101], [202]]
+    assert "scoring-mixed" in mixed["warning"]
+
+    md = sv.render_markdown({**summary, "scoring": mixed})
+    assert "R10" in md and "scoring-mixed" in md
+    assert "`42, 101` / `202`" in md
+    md.encode("cp1252")
+    assert "scoring-mixed" not in sv.render_markdown(summary)
+
+
+def test_eval_harness_refuses_to_resume_preds_generated_under_another_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R10 trusts the scoring_config a run records, and a resumed run reuses cached
+    predictions. A run interrupted under `--no-think-flag` and resumed without it must not
+    pass its cached generations off as `disable_thinking: true`: the harness refuses before
+    scoring anything, while a resume under the same configuration still works."""
+    import hashlib
+
+    import pytest
+
+    from app.research.llm_distillation import eval_harness as eh
+
+    fake_repo, _, _ = _setup_fake_repo_with_frozen_copy(tmp_path)
+    quarantine_dir = tmp_path / "seed_quarantine"
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+    monkeypatch.setattr(eh, "fetch_served_model_identity", _fake_served_model_identity)
+
+    label = "qwen3_4b_distilled_seed303"
+    preds = quarantine_dir / f"preds_{label}.jsonl"
+    base = ["--model", "fake-seed-303", "--label", label, "--report-dir", str(quarantine_dir)]
+    eh.main([*base, "--no-think-flag", "--max-items", "3"])  # the interrupted run
+    cached = [json.loads(line) for line in preds.read_text(encoding="utf-8").splitlines()]
+    assert len(cached) == 3
+    assert all(r["disable_thinking"] is False for r in cached)
+    assert all(r["generation_options"] == eh.OLLAMA_GENERATION_OPTIONS for r in cached)
+    digest = hashlib.sha256(preds.read_bytes()).hexdigest()
+
+    with pytest.raises(ValueError, match="Refusing to resume") as err:
+        eh.main(base)
+    assert "disable_thinking" in str(err.value)
+    assert hashlib.sha256(preds.read_bytes()).hexdigest() == digest
+
+    eh.main([*base, "--no-think-flag"])  # same configuration: resumes and completes
+    done = json.loads((quarantine_dir / f"metrics_{label}.json").read_text(encoding="utf-8"))
+    assert done["scoring_config"]["disable_thinking"] is False
+    from app.research.llm_distillation.corpus_builder import DEFAULT_OUTPUT_DIR
+
+    n_test = sum(
+        1 for line in (DEFAULT_OUTPUT_DIR / "test.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()
+    )
+    assert done["n"] == n_test
+    assert len(preds.read_text(encoding="utf-8").splitlines()) == n_test
+
+
+# ---------------------------------------------------------------------------
+# seed_variance R11: artifact distinctness (served GGUF blob SHA-256)
+# ---------------------------------------------------------------------------
+
+
+def _served(blob: str | None) -> dict[str, Any]:
+    return {"model_name": "fake", "gguf_blob_sha256": blob, "ollama_manifest_digest": None}
+
+
+def test_seed_variance_r11_excludes_every_seed_served_from_one_gguf(tmp_path: Path) -> None:
+    """R11: two training runs cannot yield byte-identical GGUFs, so seeds recording the same
+    served blob were scored from one artifact. Every seed in the group is excluded, including
+    a seed whose duplicate was itself excluded on other grounds."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    a, b, c = "a" * 64, "b" * 64, "c" * 64
+    no_think = {**_default_scoring_config(), "disable_thinking": False}
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 84.75, 202: 86.44, 303: 79.66, 404: 83.05},
+        served_model={42: _served(a), 101: _served(a), 202: _served(b), 303: _served(c), 404: _served(c)},
+        scoring_config={404: no_think},
+    )
+    summary = sv.aggregate(seed_dir)
+
+    assert summary["admitted_seeds"] == [202]
+    assert sorted(summary["excluded_seeds"]) == [42, 101, 303, 404]
+    r42 = " ".join(summary["excluded_seeds"][42])
+    assert "R11" in r42 and "seed(s) 101" in r42 and a[:12] in r42
+    assert "seed(s) 404" in " ".join(summary["excluded_seeds"][303])
+    r404 = " ".join(summary["excluded_seeds"][404])
+    assert "R10" in r404 and "R11" in r404
+    assert summary["artifacts"]["duplicates"] == [
+        {"gguf_blob_sha256": a, "seeds": [42, 101]},
+        {"gguf_blob_sha256": c, "seeds": [303, 404]},
+    ]
+    assert summary["artifacts"]["per_seed"][202]["gguf_blob_sha256"] == b
+    assert summary["reproduction_check"]["seed_42_present"] is False
+    assert summary["rules"].startswith("R1-R11")
+    md = sv.render_markdown(summary)
+    assert "R11" in md and "Seed `101`" in md
+    md.encode("cp1252")
+
+
+def test_seed_variance_r11_admits_seeds_without_a_blob_but_lists_them_as_unverified(
+    tmp_path: Path,
+) -> None:
+    """A missing or malformed blob cannot be checked. It must not cost the seed (a failed
+    Ollama identity lookup never fails a scoring run), but the table must say R11 did not
+    cover it. With every blob present and distinct, nothing is flagged."""
+    from app.research.llm_distillation import seed_variance as sv
+
+    seed_dir = _seed_metrics_dir(
+        tmp_path,
+        {42: 84.75, 101: 81.36, 202: 86.44, 303: 79.66},
+        served_model={42: _served("a" * 64), 202: _served(None), 303: _served("ABC")},
+    )  # 101 records no served_model at all
+    summary = sv.aggregate(seed_dir)
+    assert summary["admitted_seeds"] == [42, 101, 202, 303]
+    assert summary["artifacts"]["duplicates"] == []
+    assert summary["artifacts"]["unverified_admitted_seeds"] == [101, 202, 303]
+    md = sv.render_markdown(summary)
+    assert "Artifact distinctness unverified (R11)" in md and "`101, 202, 303`" in md
+
+    clean_dir = _seed_metrics_dir(
+        tmp_path / "clean",
+        {42: 84.75, 101: 81.36, 202: 86.44},
+        served_model={s: _served(ch * 64) for s, ch in ((42, "a"), (101, "b"), (202, "c"))},
+    )
+    clean = sv.aggregate(clean_dir)
+    assert clean["artifacts"]["unverified_admitted_seeds"] == []
+    assert "Artifact distinctness unverified" not in sv.render_markdown(clean)
+
+
+def test_seed_variance_r11_acts_on_the_blob_eval_harness_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End to end: the served_model blob eval_harness writes is what R11 reads. Seeds 42 and
+    101 are registered from one GGUF (same blob), seed 202 from its own."""
+    from app.research.llm_distillation import eval_harness as eh
+    from app.research.llm_distillation import seed_variance as sv
+
+    fake_repo, _, _ = _setup_fake_repo_with_frozen_copy(tmp_path)
+    seed_dir = tmp_path / "seed_quarantine"
+    monkeypatch.setattr(eh, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(eh, "_query_ollama", _make_fake_ollama_query())
+    blobs = {"fake-seed-42": "1" * 64, "fake-seed-101": "1" * 64, "fake-seed-202": "2" * 64}
+    monkeypatch.setattr(
+        eh,
+        "fetch_served_model_identity",
+        lambda client, model_name: {**_served(blobs[model_name]), "model_name": model_name},
+    )
+    for seed in (42, 101, 202):
+        eh.main(
+            [
+                "--model", f"fake-seed-{seed}", "--label", f"qwen3_4b_distilled_seed{seed}",
+                "--report-dir", str(seed_dir),
+            ]
+        )
+    summary = sv.aggregate(seed_dir, require_manifests=False)
+    assert summary["admitted_seeds"] == [202]
+    assert sorted(summary["excluded_seeds"]) == [42, 101]
+    assert all(
+        r.startswith("R11") for s in (42, 101) for r in summary["excluded_seeds"][s]
+    )
+    assert summary["artifacts"]["per_seed"][42]["model_name"] == "fake-seed-42"

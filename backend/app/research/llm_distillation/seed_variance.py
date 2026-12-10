@@ -30,6 +30,16 @@ The interpretation rules this implements are pre-registered in Section 5 of
       share ONE such pair, or the spread is reported as procedurally mixed.
   R9  Hardware parity: if admitted seeds span more than one (gpu, dtype) pair, the sd is
       reported as hardware-confounded.
+  R10 Scoring parity: a seed is admitted only if its metrics file records a scoring_config
+      equal to the pre-registered one. Seeds that fail are excluded with reasons. Admitted
+      seeds must additionally all share one scoring configuration. The frozen
+      metrics_qwen3_4b_distilled.json records no scoring_config, so the pre-registered value
+      rests on the measured reproduction of the frozen headline figures under eval_harness's
+      defaults, not on a recorded field. A seed with no scoring_config is excluded, never
+      admitted with a warning.
+  R11 Artifact distinctness: seeds whose metrics record the same served GGUF blob SHA-256
+      were scored from one artifact, not two training runs, and are all excluded with
+      reasons. Seeds that record no blob SHA-256 are admitted but listed as unverified.
 """
 
 from __future__ import annotations
@@ -90,6 +100,34 @@ REQUIRE_MANIFESTS = True
 #   ceil(213 / 8) * 3 = 81      ceil(223 / 8) * 3 = 84
 # A pair outside this map means packing, a changed tokenizer, or a changed sequence length.
 ACCEPTED_ROWS_TO_STEPS = {223: 84, 213: 81}
+
+# R10 pre-registered scoring configuration: eval_harness's defaults, i.e. Ollama `think: false`
+# sent, plain `format: "json"` (no schema grammar), no few-shot exemplar, the whole test split,
+# and the generation options the frozen benchmark was scored under. This is written out as a
+# literal on purpose rather than imported from eval_harness: if the harness defaults ever move,
+# a seed scored under the new defaults must fail R10 instead of the rule silently following.
+# The frozen metrics record no scoring_config, so this value is not read from the frozen run; it
+# is the configuration that reproduced the frozen headline figures exactly (DSE_PILLAR2 §5.3).
+PREREGISTERED_SCORING_CONFIG: dict[str, Any] = {
+    "disable_thinking": True,
+    "schema_constrained": False,
+    "few_shot": False,
+    "max_items": None,
+    "generation_options": {
+        "temperature": 0.0,
+        "num_predict": 512,
+        "num_ctx": 4096,
+        "repeat_penalty": 1.05,
+    },
+}
+
+# How a deviating scoring_config value was most likely produced, for R10 exclusion reasons.
+_R10_FLAG_HINTS = {
+    "disable_thinking": "scored with --no-think-flag",
+    "schema_constrained": "scored with --schema-constrained",
+    "few_shot": "scored with --few-shot",
+    "max_items": "scored with --max-items",
+}
 
 # Frozen single-run values, for the seed-42 reproduction check (R7).
 FROZEN_DISTILLED = {
@@ -313,6 +351,156 @@ def _check_r8_procedural_parity(
     return summary
 
 
+def _canonical(value: Any) -> str:
+    # Type-strict comparison: True != 1 and 1.05 != "1.05" here, unlike plain `==`.
+    return json.dumps(value, sort_keys=True)
+
+
+def _r10_rescore_command(metrics: dict[str, Any]) -> str:
+    label = metrics.get("run_label") or "qwen3_4b_distilled_seed<n>"
+    model = metrics.get("model_name") or "<seed model>"
+    return (
+        f"python -m app.research.llm_distillation.eval_harness --model {model} --label {label} "
+        "--report-dir ..\\reports\\llm_distillation\\seed_variance"
+    )
+
+
+def _check_r10_scoring_parity(metrics: dict[str, Any]) -> list[str]:
+    """Return a list of R10 exclusion reasons for a seed metrics file (empty list = admitted).
+
+    Fails closed: a file that records no scoring_config is excluded, because the configuration
+    it was scored under cannot be known, and --no-think-flag alone was measured to move overall
+    Primary by 1.69 pp on the deployed artifact.
+    """
+    rescore = (
+        f"re-score with `{_r10_rescore_command(metrics)}` (no --no-think-flag, "
+        "--schema-constrained, --few-shot or --max-items), using an eval_harness that records "
+        "scoring_config"
+    )
+    config = metrics.get("scoring_config")
+    if config is None:
+        return [
+            "R10: metrics file records no scoring_config, so the configuration it was scored "
+            f"under is unknown; {rescore}"
+        ]
+    if not isinstance(config, dict):
+        return [f"R10: scoring_config is not an object ({config!r}); {rescore}"]
+
+    reasons: list[str] = []
+    want = PREREGISTERED_SCORING_CONFIG
+    for key in sorted(set(want) | set(config)):
+        if key not in config:
+            reasons.append(f"R10: scoring_config.{key} missing (pre-registered {want[key]!r})")
+        elif key not in want:
+            reasons.append(f"R10: scoring_config.{key}={config[key]!r} is not a pre-registered key")
+        elif _canonical(config[key]) != _canonical(want[key]):
+            hint = _R10_FLAG_HINTS.get(key, "generation options differ from the frozen benchmark's")
+            reasons.append(
+                f"R10: scoring_config.{key}={config[key]!r} != pre-registered {want[key]!r} ({hint})"
+            )
+    if reasons:
+        reasons.append(f"R10: {rescore}")
+    return reasons
+
+
+def _check_r10_scoring_uniformity(
+    per_seed: dict[int, dict[str, Any]], admitted: list[int]
+) -> dict[str, Any]:
+    """R10, across seeds: every admitted seed must share one scoring configuration.
+
+    While the per-seed check demands exact equality with PREREGISTERED_SCORING_CONFIG, two
+    admitted seeds cannot differ, so through aggregate() this can only fire if that check is
+    relaxed or bypassed. It is kept so that the condition the sd depends on is checked directly
+    rather than inferred, and it is surfaced the way R8 surfaces a procedurally mixed arm.
+    """
+    groups: dict[str, tuple[Any, list[int]]] = {}
+    for seed in admitted:
+        config = per_seed.get(seed, {}).get("scoring_config")
+        groups.setdefault(_canonical(config), (config, []))[1].append(seed)
+    ordered = sorted(groups.values(), key=lambda group: group[1][0])
+    mixed = len(ordered) > 1
+    summary: dict[str, Any] = {
+        "preregistered": PREREGISTERED_SCORING_CONFIG,
+        "configs": [{"scoring_config": cfg, "seeds": seeds} for cfg, seeds in ordered],
+        "mixed": mixed,
+    }
+    if mixed:
+        text = " vs ".join(
+            "[" + ", ".join(str(s) for s in seeds) + "]" for _cfg, seeds in ordered
+        )
+        summary["warning"] = (
+            f"R10: scoring-mixed - admitted seeds were scored under {len(ordered)} different "
+            f"scoring configurations (seeds {text}); the reported sd mixes a scoring "
+            "difference with seed noise."
+        )
+    return summary
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _served_blob(metrics: dict[str, Any]) -> str | None:
+    served = metrics.get("served_model")
+    blob = served.get("gguf_blob_sha256") if isinstance(served, dict) else None
+    return blob if isinstance(blob, str) and _SHA256_HEX_RE.match(blob) else None
+
+
+def _check_r11_distinct_artifacts(
+    per_seed: dict[int, dict[str, Any]],
+) -> tuple[dict[int, list[str]], dict[str, Any]]:
+    """R11: no two scored seeds may have been served from the same GGUF.
+
+    Different seeds change LoRA initialisation, data order and global RNG, so two training runs
+    cannot produce byte-identical GGUFs; a shared blob means one artifact was registered under
+    two seed labels (an `ollama create` run in the wrong seed folder). Its predictions would be
+    counted twice and shrink the sd. Which label the artifact really belongs to cannot be told
+    from the metrics, so every seed in the group is excluded. This is checked over all scored
+    seeds, not only admitted ones: a duplicate of an excluded seed is just as suspect.
+
+    A seed that records no blob (scored before served_model existed, or Ollama did not report
+    one) cannot be checked. It is not excluded, since a failed identity lookup must not cost a
+    seed, but it is listed so the table says the check did not cover it.
+    """
+    by_blob: dict[str, list[int]] = {}
+    per_seed_ids: dict[int, dict[str, Any]] = {}
+    unverified: list[int] = []
+    for seed in sorted(per_seed):
+        served = per_seed[seed].get("served_model")
+        served = served if isinstance(served, dict) else {}
+        blob = _served_blob(per_seed[seed])
+        per_seed_ids[seed] = {
+            "gguf_blob_sha256": blob,
+            "ollama_manifest_digest": served.get("ollama_manifest_digest"),
+            "model_name": served.get("model_name") or per_seed[seed].get("model_name"),
+        }
+        if blob is None:
+            unverified.append(seed)
+        else:
+            by_blob.setdefault(blob, []).append(seed)
+
+    reasons: dict[int, list[str]] = {}
+    groups: list[tuple[str, list[int]]] = [
+        (blob, members)
+        for blob, members in sorted(by_blob.items(), key=lambda item: item[1][0])
+        if len(members) > 1
+    ]
+    for blob, members in groups:
+        for member in members:
+            others = ", ".join(str(s) for s in members if s != member)
+            reasons[member] = [
+                f"R11: served GGUF blob sha256 {blob[:12]}... is identical "
+                f"to seed(s) {others}; one artifact was scored under more than one seed label. "
+                "Re-register each seed from its own seed_<n> folder (`ollama create` with that "
+                "seed's Modelfile and GGUF) and re-score"
+            ]
+    summary: dict[str, Any] = {
+        "per_seed": per_seed_ids,
+        "duplicates": [{"gguf_blob_sha256": blob, "seeds": members} for blob, members in groups],
+        "unverified_seeds": unverified,
+    }
+    return reasons, summary
+
+
 def sd_interval(sd: float, n: int) -> tuple[float, float] | None:
     """Two-sided 95% interval for a sample sd from n observations (chi-square, df = n-1).
 
@@ -422,15 +610,18 @@ def aggregate(
         )
 
     # R8 - configuration parity gate: admit only seeds matching the frozen training procedure.
+    # R10 - scoring parity gate: admit only seeds scored under the pre-registered configuration.
+    # R11 - artifact distinctness: no two scored seeds may share one served GGUF.
+    r11_reasons, artifact_summary = _check_r11_distinct_artifacts(per_seed)
     admitted_seeds: list[int] = []
     excluded_seeds: dict[int, list[str]] = {}
     for seed in seeds:
         manifest = manifests.get(seed)
-        if manifest is None:
-            # Reachable only when require_manifests is explicitly overridden to False.
-            admitted_seeds.append(seed)
-            continue
-        reasons = _check_r8_config_parity(manifest)
+        # manifest is None only when require_manifests is explicitly overridden to False; R8
+        # then has nothing to check, but R10 reads the metrics file and still applies.
+        reasons = [] if manifest is None else _check_r8_config_parity(manifest)
+        reasons += _check_r10_scoring_parity(per_seed[seed])
+        reasons += r11_reasons.get(seed, [])
         if reasons:
             excluded_seeds[seed] = reasons
         else:
@@ -438,6 +629,11 @@ def aggregate(
 
     # R8 across seeds - every admitted seed must share one (rows, steps) pair.
     procedure_summary = _check_r8_procedural_parity(manifests, admitted_seeds)
+    # R10 across seeds - every admitted seed must share one scoring configuration.
+    scoring_summary = _check_r10_scoring_uniformity(per_seed, admitted_seeds)
+    artifact_summary["unverified_admitted_seeds"] = [
+        s for s in admitted_seeds if s in artifact_summary["unverified_seeds"]
+    ]
 
     # R9 - hardware parity across admitted seeds only.
     hw_by_admitted: dict[int, dict[str, Any]] = {}
@@ -564,7 +760,9 @@ def aggregate(
             )
     elif excluded_seeds:
         clearance["survives_seed_variance"] = None
-        clearance["verdict"] = "No admitted seeds: all scored seeds were excluded by R8."
+        clearance["verdict"] = (
+            "No admitted seeds: all scored seeds were excluded by R8, R10 or R11."
+        )
     else:
         clearance["survives_seed_variance"] = None
         clearance["verdict"] = "No seed results available."
@@ -581,6 +779,8 @@ def aggregate(
         "missing_manifests": missing_manifests,
         "hardware": hardware_summary,
         "procedure": procedure_summary,
+        "scoring": scoring_summary,
+        "artifacts": artifact_summary,
         "reference_seed": REFERENCE_SEED,
         "reproduction_check": repro,
         "overall_primary_clearance": clearance,
@@ -591,7 +791,7 @@ def aggregate(
             "(reported separately as Wilson 95% CIs), teacher error, the cross-task ticker "
             "overlap, or the open Task B attention_label specification questions."
         ),
-        "rules": "R1-R9, pre-registered in DSE_PILLAR2_FINAL_RESULTS.md Section 5.",
+        "rules": "R1-R11, pre-registered in DSE_PILLAR2_FINAL_RESULTS.md Section 5.",
     }
 
 
@@ -602,6 +802,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
     excluded: dict[Any, list[str]] = summary.get("excluded_seeds") or {}
     hardware: dict[str, Any] = summary.get("hardware") or {}
     procedure: dict[str, Any] = summary.get("procedure") or {}
+    scoring: dict[str, Any] = summary.get("scoring") or {}
+    artifacts: dict[str, Any] = summary.get("artifacts") or {}
 
     lines: list[str] = []
     if excluded:
@@ -618,7 +820,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append("")
 
     if excluded:
-        lines.append("> **Excluded seeds (R8 — configuration parity):**")
+        lines.append(
+            "> **Excluded seeds (R8 — configuration parity; R10 — scoring parity; "
+            "R11 — artifact distinctness):**"
+        )
         for seed in sorted(excluded, key=int):
             reasons = "; ".join(excluded[seed])
             lines.append(f"> - Seed `{seed}`: {reasons}")
@@ -627,7 +832,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if n_admitted == 0:
         lines.append(
             f"> **No seeds admitted:** 0 of {n_completed} scored seed(s) passed R8 configuration "
-            "parity, so no aggregate statistics or metric table are reported."
+            "parity, R10 scoring parity and R11 artifact distinctness, so no aggregate "
+            "statistics or metric table are reported."
         )
         lines.append("")
         cl = summary["overall_primary_clearance"]
@@ -642,6 +848,28 @@ def render_markdown(summary: dict[str, Any]) -> str:
         lines.append(
             f"> **R8 — procedurally mixed:** admitted seeds span {ptext}. The spread below "
             "mixes a training-length difference with seed noise; it is not a clean seed sd."
+        )
+        lines.append("")
+
+    if scoring.get("mixed"):
+        groups = scoring.get("configs") or []
+        gtext = " / ".join(
+            "`" + ", ".join(str(s) for s in g.get("seeds") or []) + "`" for g in groups
+        )
+        lines.append(
+            f"> **R10 — scoring-mixed:** admitted seeds were scored under {len(groups)} "
+            f"different scoring configurations (seeds {gtext}). The spread below mixes a "
+            "scoring difference with training-seed noise; it is not a clean seed sd."
+        )
+        lines.append("")
+
+    unverified = artifacts.get("unverified_admitted_seeds") or []
+    if unverified:
+        lines.append(
+            "> **Artifact distinctness unverified (R11):** admitted seed(s) `"
+            + ", ".join(str(s) for s in unverified)
+            + "` record no served GGUF blob SHA-256, so R11 could not confirm they were scored "
+            "from distinct artifacts."
         )
         lines.append("")
 
