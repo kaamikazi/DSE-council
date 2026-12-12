@@ -5,10 +5,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from app.research.llm_distillation.corpus_builder import REPO_ROOT
 from app.research.llm_distillation.verifier import load_valid_trading_codes, verify_output
 
 VALID_CODES = load_valid_trading_codes(REPO_ROOT / "config" / "watchtower_instrument_master.csv")
+
+# The corpus, frozen teacher/student reports and adjudication worksheets are local research
+# artifacts (data/research_datasets/ and reports/ are gitignored). Tests that read them skip
+# on a fresh clone or in CI instead of failing; on the research machine they all run.
+LOCAL_CORPUS_DIR = REPO_ROOT / "data" / "research_datasets" / "llm_distillation"
+LOCAL_REPORT_DIR = REPO_ROOT / "reports" / "llm_distillation"
+requires_local_artifacts = pytest.mark.skipif(
+    not (LOCAL_CORPUS_DIR.is_dir() and LOCAL_REPORT_DIR.is_dir()),
+    reason="local LLM-distillation corpus and reports are not present (gitignored)",
+)
 
 
 def test_task_a_passes_grounded_bangla_disclosure() -> None:
@@ -128,6 +140,7 @@ def test_comma_formatted_numbers_are_grounded() -> None:
     assert res.passed, f"Expected comma-formatted number to verify, got: {res.violations}"
 
 
+@requires_local_artifacts
 def test_corpus_splits_are_group_disjoint() -> None:
     raw_path = REPO_ROOT / "data" / "research_datasets" / "llm_distillation" / "raw_corpus.jsonl"
     assert raw_path.exists(), "raw_corpus.jsonl must exist"
@@ -160,6 +173,7 @@ def test_disclosed_cross_task_ticker_overlap_is_bounded_and_entity_global_elimin
     assert new_b[0][0] == "test"
 
 
+@requires_local_artifacts
 def test_gates_populated_diagnostic_does_not_alter_frozen_teacher_filter() -> None:
     """Item 5b non-interference proof: replaying `verify_output` over teacher_raw_responses.jsonl
     must reproduce exactly 328 passed / 23 rejected and the exact violation_counts dict recorded
@@ -235,6 +249,7 @@ def test_gates_populated_diagnostic_does_not_alter_frozen_teacher_filter() -> No
     assert violation_counts == fr["violation_counts"]
 
 
+@requires_local_artifacts
 def test_human_adjudication_worksheet_is_complete_blank_and_blind() -> None:
     """Change 3 blinding & schema test: worksheet covers all 59 test items, has the exact
     re-scoped schema (Task B attention_label removed; ordinal quality maps added), leaves
@@ -295,6 +310,7 @@ def test_human_adjudication_worksheet_is_complete_blank_and_blind() -> None:
                 assert rating == "", f"{ex_id}.{qfield}[{sys_name}] is not blank: {rating!r}"
 
 
+@requires_local_artifacts
 def test_majority_baselines_and_attention_label_rule_diagnostic() -> None:
     """Changes 1 & 2 verification: majority-class baselines mark Task B attention_label and
     Task C answerable_from_excerpt as `at_floor: True`, `derive_expected_attention_label`
@@ -386,6 +402,7 @@ def test_majority_baselines_and_attention_label_rule_diagnostic() -> None:
     assert "marginal" in ov_prim["margin_interpretation"].lower()
 
 
+@requires_local_artifacts
 def test_derive_expected_attention_label_frozen_on_all_23_task_b_test_items() -> None:
     """Regression guard: pins `derive_expected_attention_label` outputs on all 23 Task B test items
     (distribution: 20 DATA_ISSUE, 3 WATCH) so a future edit cannot silently move the rule while the
@@ -467,6 +484,7 @@ def test_derive_expected_attention_label_frozen_on_all_23_task_b_test_items() ->
     )
 
 
+@requires_local_artifacts
 def test_task_b_attention_divergence_three_class_breakdown_pinned() -> None:
     """Task 1 pinning test: verifies the standalone 3-class divergence breakdown report
     (`reports/llm_distillation/task_b_attention_divergence_breakdown.json`) and live
@@ -514,6 +532,7 @@ def test_task_b_attention_divergence_three_class_breakdown_pinned() -> None:
     )
 
 
+@requires_local_artifacts
 def test_score_against_human_gold_refuses_blank_and_partial_worksheets(tmp_path: Path) -> None:
     """Task 3 fail-closed test: score_against_human_gold must raise IncompleteAdjudicationError
     (not a warning) when any row still has empty label fields, and must not write human_gold_metrics.json.
@@ -888,6 +907,7 @@ def _seed_metrics_dir(
     return out
 
 
+@requires_local_artifacts
 def test_seed_variance_r1_reports_the_mean_and_never_the_best_seed(tmp_path: Path) -> None:
     """R1: the reported central value is the arithmetic mean across seeds.
 
@@ -911,6 +931,7 @@ def test_seed_variance_r1_reports_the_mean_and_never_the_best_seed(tmp_path: Pat
     assert "best seed" not in table.lower()
 
 
+@requires_local_artifacts
 def test_seed_variance_r2_seed_42_is_the_reference_and_reported_beside_the_mean(
     tmp_path: Path,
 ) -> None:
@@ -927,6 +948,7 @@ def test_seed_variance_r2_seed_42_is_the_reference_and_reported_beside_the_mean(
     assert "Reference seed `42` = the deployed artifact" in sv.render_markdown(summary)
 
 
+@requires_local_artifacts
 def test_seed_variance_r3_seed_sd_is_never_summed_with_the_wilson_interval(
     tmp_path: Path,
 ) -> None:
@@ -950,6 +972,7 @@ def test_seed_variance_r3_seed_sd_is_never_summed_with_the_wilson_interval(
         assert forbidden not in blob, f"R3 violated: summary exposes {forbidden}"
 
 
+@requires_local_artifacts
 def test_seed_variance_r4_at_floor_metrics_warn_even_when_sd_is_zero(tmp_path: Path) -> None:
     """R4: a zero sd on an at-floor metric is a degenerate target, not model precision."""
     from app.research.llm_distillation import seed_variance as sv
@@ -970,6 +993,7 @@ def test_seed_variance_r4_at_floor_metrics_warn_even_when_sd_is_zero(tmp_path: P
     assert "floor_warning" not in summary["metrics"]["primary_agreement_pct"]
 
 
+@requires_local_artifacts
 def test_seed_variance_r5_withdraws_the_marginal_clearance_when_noise_swamps_it(
     tmp_path: Path,
 ) -> None:
@@ -997,6 +1021,7 @@ def test_seed_variance_r5_withdraws_the_marginal_clearance_when_noise_swamps_it(
     assert "marginal" in cl_tight["verdict"]
 
 
+@requires_local_artifacts
 def test_seed_variance_r6_suppresses_sd_below_three_seeds(tmp_path: Path) -> None:
     """R6: a two-seed 'sd' is not a spread estimate, so none is reported."""
     from app.research.llm_distillation import seed_variance as sv
@@ -1020,6 +1045,7 @@ def test_seed_variance_r6_suppresses_sd_below_three_seeds(tmp_path: Path) -> Non
     assert three["metrics"]["primary_agreement_pct"]["sd"] is not None
 
 
+@requires_local_artifacts
 def test_seed_variance_r7_reproduction_check_flags_drift_and_ignores_latency(
     tmp_path: Path,
 ) -> None:
@@ -1142,6 +1168,7 @@ def test_seed_variance_collect_quarantines_seeds_and_never_touches_frozen_artifa
     sv._assert_not_frozen(seed_dir / "seed_variance_table.md")
 
 
+@requires_local_artifacts
 def test_seed_variance_gate_populated_derivation_reproduces_published_values() -> None:
     """The Gate Populated % derivation must reproduce the three published figures exactly.
 
@@ -1165,6 +1192,7 @@ def test_seed_variance_gate_populated_derivation_reproduces_published_values() -
     assert derive_gate_populated_pct(DEFAULT_REPORT_DIR, "no_such_run") is None
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_excludes_packed_seed_and_averages_admitted_only(tmp_path: Path) -> None:
     """R8: a packed seed (packing=True, 90 steps, 119 rows) is excluded with reasons and
     never enters mean, sd, sd interval, min, max, range, or the R5 clearance test.
@@ -1221,6 +1249,7 @@ def test_seed_variance_r8_excludes_packed_seed_and_averages_admitted_only(tmp_pa
     assert "packing" in md
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_excludes_seed_with_non_empty_config_drift(tmp_path: Path) -> None:
     """R8: non-empty `effective_config.config_drift` excludes a seed even if steps/rows/packing look clean."""
     import statistics
@@ -1245,6 +1274,7 @@ def test_seed_variance_r8_excludes_seed_with_non_empty_config_drift(tmp_path: Pa
     assert 202 not in entry["per_seed"]
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_admits_seed_with_packing_unsupported(tmp_path: Path) -> None:
     """R8: older TRL versions that lack a `packing` option record `packing: 'unsupported'` and are admitted."""
     import statistics
@@ -1267,6 +1297,7 @@ def test_seed_variance_r8_admits_seed_with_packing_unsupported(tmp_path: Path) -
     assert entry["sd"] is not None
 
 
+@requires_local_artifacts
 def test_seed_variance_r9_flags_hardware_confounded_sd_across_mixed_gpus(tmp_path: Path) -> None:
     """R9: mixing (Tesla T4, fp16) and (NVIDIA L4, bf16) among admitted seeds marks sd as hardware-confounded."""
     from app.research.llm_distillation import seed_variance as sv
@@ -1297,6 +1328,7 @@ def test_seed_variance_r9_flags_hardware_confounded_sd_across_mixed_gpus(tmp_pat
     assert "hardware-confounded" not in sv.render_markdown(same_summary).lower()
 
 
+@requires_local_artifacts
 def test_seed_variance_require_manifests_raises_and_override_works(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -1322,6 +1354,7 @@ def test_seed_variance_require_manifests_raises_and_override_works(
     assert via_const["admitted_seeds"] == [42, 101, 202]
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_all_excluded_produces_no_statistics_and_clear_message(
     tmp_path: Path,
 ) -> None:
@@ -1358,6 +1391,7 @@ def test_seed_variance_r8_all_excluded_produces_no_statistics_and_clear_message(
     assert "Seed `42`" in md and "Seed `101`" in md
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_admits_the_real_213_row_81_step_run(tmp_path: Path) -> None:
     """R8: 213 rows / 81 steps is the frozen procedure, not drift, and is admitted.
 
@@ -1392,6 +1426,7 @@ def test_seed_variance_r8_admits_the_real_213_row_81_step_run(tmp_path: Path) ->
     assert sv.ACCEPTED_ROWS_TO_STEPS == {223: 84, 213: 81}
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_excludes_rows_and_steps_that_disagree(tmp_path: Path) -> None:
     """R8: an accepted row count with the wrong step count is still excluded.
 
@@ -1426,6 +1461,7 @@ def test_seed_variance_r8_excludes_rows_and_steps_that_disagree(tmp_path: Path) 
     assert entry["mean"] == round(statistics.mean([84.75, 81.36, 86.44]), 4)
 
 
+@requires_local_artifacts
 def test_seed_variance_r8_flags_procedurally_mixed_seeds(tmp_path: Path) -> None:
     """R8 across seeds: 213/81 and 223/84 are each valid but must not be silently averaged.
 
@@ -1535,6 +1571,7 @@ def _make_cli_fixture(
     return frozen_dir, drive_dir, frozen_digests
 
 
+@requires_local_artifacts
 def test_seed_variance_main_happy_path_five_seeds_and_manifest_copy_semantics(
     tmp_path: Path,
 ) -> None:
@@ -1605,6 +1642,7 @@ def test_seed_variance_main_happy_path_five_seeds_and_manifest_copy_semantics(
         assert hashlib.sha256((frozen_dir / name).read_bytes()).hexdigest() == digest
 
 
+@requires_local_artifacts
 def test_seed_variance_main_missing_manifest_exits_nonzero_and_override_records_flag(
     tmp_path: Path, capsys: Any
 ) -> None:
@@ -1650,6 +1688,7 @@ def test_seed_variance_main_missing_manifest_exits_nonzero_and_override_records_
     assert written["admitted_seeds"] == [42, 101, 202, 303, 404]
 
 
+@requires_local_artifacts
 def test_seed_variance_main_all_excluded_by_r8_exits_nonzero_and_writes_no_table(
     tmp_path: Path,
 ) -> None:
@@ -1687,6 +1726,7 @@ def test_seed_variance_main_all_excluded_by_r8_exits_nonzero_and_writes_no_table
     assert "No seeds admitted" in table
 
 
+@requires_local_artifacts
 def test_seed_variance_main_and_collect_refuse_frozen_basenames(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -1734,6 +1774,7 @@ def test_seed_variance_main_and_collect_refuse_frozen_basenames(
         assert hashlib.sha256((frozen_dir / name).read_bytes()).hexdigest() == digest
 
 
+@requires_local_artifacts
 def test_seed_variance_clobbering_hazard_demonstrated_and_prevented_by_collect(
     tmp_path: Path,
 ) -> None:
@@ -1861,6 +1902,7 @@ def _make_fake_ollama_query() -> Any:
     return _fake_query
 
 
+@requires_local_artifacts
 def test_eval_harness_report_dir_isolates_frozen_baselines_during_scoring(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1929,6 +1971,7 @@ def test_eval_harness_report_dir_isolates_frozen_baselines_during_scoring(
     assert not (moved_dest / "benchmark_summary.md").exists()
 
 
+@requires_local_artifacts
 def test_eval_harness_report_dir_runs_additive_diagnostics_for_seed_metrics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1982,6 +2025,7 @@ def test_eval_harness_report_dir_runs_additive_diagnostics_for_seed_metrics(
     )
 
 
+@requires_local_artifacts
 def test_eval_harness_report_dir_none_preserves_default_location(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2025,6 +2069,7 @@ def test_eval_harness_report_dir_none_preserves_default_location(
     assert not (DEFAULT_REPORT_DIR / "metrics_default_cli_check.json").exists()
 
 
+@requires_local_artifacts
 def test_eval_harness_render_only_report_dir_isolated_from_real_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2247,6 +2292,7 @@ def test_notebook_aggregator_manifest_contract_and_step_arithmetic() -> None:
     assert "seed_" in str_constants
 
 
+@requires_local_artifacts
 def test_seed_variance_e2e_workflow_chain_and_failure_variants(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2603,6 +2649,7 @@ def test_seed_variance_e2e_workflow_chain_and_failure_variants(
     assert "404" in err_out
 
 
+@requires_local_artifacts
 def test_seed_variance_table_is_printable_on_a_windows_console(tmp_path: Path) -> None:
     """The rendered table reaches the operator through `print(table)` in `main()`, and a stock
     Windows console encodes stdout as cp1252. A typographic character with no cp1252 mapping

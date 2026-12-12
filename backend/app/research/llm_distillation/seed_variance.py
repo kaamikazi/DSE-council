@@ -446,7 +446,8 @@ def aggregate(
         manifest = manifests.get(seed)
         if manifest is None:
             continue
-        hw = manifest.get("hardware") if isinstance(manifest.get("hardware"), dict) else {}
+        hardware = manifest.get("hardware")
+        hw = hardware if isinstance(hardware, dict) else {}
         gpu = hw.get("gpu")
         dtype = hw.get("dtype")
         hw_by_admitted[seed] = {"gpu": gpu, "dtype": dtype}
@@ -765,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
     # an unencodable character would abort a finished aggregate with a traceback and a
     # non-zero exit. Degrade the console output instead; the files on disk stay UTF-8.
     try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     except (AttributeError, OSError, ValueError):
         pass
 

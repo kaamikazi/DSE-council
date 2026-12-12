@@ -15,6 +15,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import random
 import re
 import zipfile
@@ -32,7 +33,9 @@ from .prompts import (
 )
 from .schemas import TaskType
 
-REPO_ROOT = Path(r"E:\DSE AutoTrader WorkCopy")
+# backend/app/research/llm_distillation/corpus_builder.py -> repository root. Set
+# DSE_REPO_ROOT to point the distillation tools at another working copy.
+REPO_ROOT = Path(os.environ.get("DSE_REPO_ROOT") or Path(__file__).resolve().parents[4])
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "data" / "research_datasets" / "llm_distillation"
 
 DSE_MARKET_KEYWORDS = (

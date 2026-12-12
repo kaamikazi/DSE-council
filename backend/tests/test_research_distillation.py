@@ -254,6 +254,7 @@ def test_shuffle_null_destroys_ridge_edge(synthetic: pd.DataFrame) -> None:
     If an edge survives this, the pipeline is reading the label through some channel
     other than the features, and every reported number is void.
     """
+    pytest.importorskip("sklearn", reason="install the research ML dependencies")
     rows = synthetic[synthetic.eligible & synthetic.features_complete & synthetic.valid_20].copy()
     folds = splits.walk_forward(rows, horizon=20, first_validate_year=2017)
     assert folds
@@ -457,6 +458,7 @@ def test_constant_rank_column_cannot_affect_a_ridge_prediction() -> None:
     are identical with and without it. This is a property of the estimator, proved
     here on a synthetic design so it needs no fit on the research panel.
     """
+    pytest.importorskip("sklearn", reason="install the research ML dependencies")
     from sklearn.linear_model import Ridge as SkRidge  # type: ignore[import-untyped]
 
     rng = np.random.default_rng(0)

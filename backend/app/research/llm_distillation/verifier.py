@@ -216,7 +216,7 @@ def derive_expected_attention_label(
     if not has_score and raw_lbl is None and rep_lbl is None:
         return None
 
-    score = int(score_obj["total"]) if has_score else 0
+    score = int(score_obj["total"]) if has_score and isinstance(score_obj, dict) else 0
     if raw_lbl not in {"HIGH_ATTENTION", "WATCH", "NORMAL"}:
         # Authoritative Watchtower raw_attention_label formula (watchtower.py:1904-1906)
         raw_lbl = "HIGH_ATTENTION" if score >= 8 else "WATCH" if score >= 4 else "NORMAL"
