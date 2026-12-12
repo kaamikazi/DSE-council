@@ -15,7 +15,9 @@ from dotenv import dotenv_values
 from .corpus_builder import DEFAULT_OUTPUT_DIR, REPO_ROOT
 from .verifier import load_valid_trading_codes, verify_output
 
-DEFAULT_KEY_ENV_FILE = Path(r"E:\arts and stuff\TTS automation\.env")
+# A .env file to read GEMINI_API_KEY from when it is not already in the environment.
+# Defaults to the repository's own (gitignored) .env; set GEMINI_ENV_FILE to use another.
+DEFAULT_KEY_ENV_FILE = Path(os.environ.get("GEMINI_ENV_FILE") or REPO_ROOT / ".env")
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 
