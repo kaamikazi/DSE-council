@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
-import shap  # type: ignore[import-untyped]
-from sklearn.ensemble import RandomForestRegressor  # type: ignore[import-untyped]
+import shap
+from sklearn.ensemble import RandomForestRegressor
 
 from app.research.distillation import (
     config as C,
@@ -276,7 +276,7 @@ def run_development_extensions() -> dict[str, Any]:
         }
         for i, f in enumerate(feat_names)
     ]
-    ridge_shap_summary.sort(key=lambda d: -d["mean_abs_shap"])
+    ridge_shap_summary.sort(key=lambda d: -cast(float, d["mean_abs_shap"]))
 
     # LightGBM TreeExplainer SHAP
     lgb_m = models.LgbmRank()
@@ -290,7 +290,7 @@ def run_development_extensions() -> dict[str, Any]:
         }
         for i, f in enumerate(feat_names)
     ]
-    lgb_shap_summary.sort(key=lambda d: -d["mean_abs_shap"])
+    lgb_shap_summary.sort(key=lambda d: -cast(float, d["mean_abs_shap"]))
 
     out = {
         "random_forest_h5": rf_h5,
@@ -412,7 +412,7 @@ def run_final_holdout_once() -> dict[str, Any]:
             skew_val = float(pd.Series(rets).skew()) if len(rets) > 3 else 0.0
             kurt_val = float(pd.Series(rets).kurt() + 3.0) if len(rets) > 3 else 3.0
             dsr_60 = M.deflated_sharpe(
-                float(tv_60["time_varying_sharpe"]),
+                float(cast(float, tv_60["time_varying_sharpe"])),
                 n_trials=n_sel_trials,
                 n_periods=len(rets),
                 skew=skew_val if np.isfinite(skew_val) else 0.0,
@@ -538,7 +538,7 @@ def recompute_holdout_equal_weight_ref_in_place() -> dict[str, Any]:
 
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     assert registry.trial_count() == ledger_before, "HARD CONSTRAINT VIOLATION: ledger mutated!"
-    return report["equal_weight_universe_zero_cost_ref"]
+    return cast(dict[str, Any], report["equal_weight_universe_zero_cost_ref"])
 
 
 if __name__ == "__main__":

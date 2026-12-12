@@ -77,7 +77,7 @@ class Ridge(Scorer):
     _model: Any = None
 
     def fit(self, train: pd.DataFrame, horizon: int) -> None:
-        from sklearn.linear_model import Ridge as SkRidge  # type: ignore[import-untyped]
+        from sklearn.linear_model import Ridge as SkRidge
 
         x = train[self.feature_names].to_numpy()
         y = train[f"y_rank_{horizon}"].to_numpy()

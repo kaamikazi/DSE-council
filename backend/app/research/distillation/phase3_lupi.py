@@ -31,7 +31,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd  # type: ignore[import-untyped]
 from scipy import stats  # type: ignore[import-untyped]
-from sklearn.linear_model import Ridge as SkRidge  # type: ignore[import-untyped]
+from sklearn.linear_model import Ridge as SkRidge
 
 from app.research.distillation import config as C
 from app.research.distillation import features, metrics as M, panel as P, portfolio, registry, risk_free, splits
