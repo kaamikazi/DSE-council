@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from app.research.distillation import features, phase3_lupi, risk_free
+from app.research.distillation import features, risk_free
 
 
 def test_verified_bangladesh_rates_exclude_unverified_and_match_holdout_tbill() -> None:
@@ -26,12 +26,28 @@ def test_verified_bangladesh_rates_exclude_unverified_and_match_holdout_tbill() 
     assert 11.15 <= float(np.mean(vals)) <= 11.40
 
 
+def _phase3_lupi():  # type: ignore[no-untyped-def]
+    """Import the Phase 3 module only when its research-only ML dependencies exist.
+
+    ``phase3_lupi`` imports lightgbm, scipy and scikit-learn at module level. Those come
+    from ``requirements/research.in`` and are not in the default test lock, so importing it
+    at collection time used to break every test in this file on a plain install.
+    """
+    for dependency in ("lightgbm", "scipy", "sklearn"):
+        pytest.importorskip(dependency, reason="install the research ML dependencies")
+    from app.research.distillation import phase3_lupi
+
+    return phase3_lupi
+
+
 def test_phase3_firewall_rejects_privileged_column_in_student_features() -> None:
+    phase3_lupi = _phase3_lupi()
     with pytest.raises(phase3_lupi.PrivilegedFirewallViolation):
         phase3_lupi.assert_student_features_clean(features.ranked_names() + ["z_post_release_ret"])
 
 
 def test_phase3_firewall_rule2_rejects_lookahead_crossing_purge_boundary() -> None:
+    phase3_lupi = _phase3_lupi()
     df = pd.DataFrame(
         {
             "Date": pd.date_range("2020-01-01", periods=5),
